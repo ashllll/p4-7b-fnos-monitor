@@ -181,7 +181,8 @@ void fnos_net_set_credentials(const char *ssid, const char *pass)
     s_wifi_submit_reason[0] = 0;
 }
 void fnos_net_scan_request(void) { wifi_stub_reset(); }
-bool fnos_net_scan_busy(void)    { return false; }
+static bool s_scan_busy;
+bool fnos_net_scan_busy(void)    { return s_scan_busy; }
 bool fnos_net_scan_failed(void)  { return false; }
 void fnos_net_scan_clear(void)   { }
 int  fnos_net_scan_results(fnos_ap_t *out, int max)

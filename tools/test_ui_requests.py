@@ -150,7 +150,8 @@ typedef int lv_obj_t;
 typedef int lv_display_t;
 typedef struct {int unused;} lv_anim_t;
 static struct {int from,to,direction;int32_t offset,start,end,width,velocity,painted,spring_b;bool active,tracking,dragging;uint32_t duration;float phase_velocity,start_velocity;} s_motion;
-static struct {lv_obj_t *page[6],*viewport,*diagnostics_button;} s_ui;
+static struct {lv_obj_t *page[6],*viewport,*diagnostics_button,*nav_tracer,*nav_mark[6];} s_ui;
+static bool s_pair_open;
 static bool s_refresh_pending, fail_anim, reduced;
 static struct {bool online;} s_st;
 static void uk_number_motion_enable(bool on){(void)on;}

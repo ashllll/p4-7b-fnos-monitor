@@ -229,6 +229,9 @@ void uk_trend_range_live(lv_obj_t *chart, bool live); /* Stale/unavailable range
    Pass zero for backfill/unknown cadence (establish the window immediately). */
 void uk_trend_push(lv_obj_t *chart, int32_t series_idx, int32_t v, uint32_t interval_ms);
 void uk_trend_clear(lv_obj_t *chart);  /* Reset both rings and presentation time. */
+lv_obj_t *uk_motion_preview_create(lv_obj_t *parent);
+void uk_motion_preview_play(lv_obj_t *obj);
+void uk_trend_reveal(lv_obj_t *chart);
 void uk_trend_settle(lv_obj_t *chart);
 /* Page motion (drag/tap/reveal) active: keep real-time travel; optional cap on
    chart repaint (0 = full rate) never above TREND_FPS. */

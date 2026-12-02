@@ -45,6 +45,16 @@ static void verify_chart_range_continuity(void)
     for (int i = 0; i < 32; i++) uk_trend_push(chart, 0, 40, 0);
     lv_obj_update_layout(chart);
     int32_t before = range_cursor_y(chart), ymin, ymax;
+    lv_area_t area;
+    lv_obj_get_content_coords(chart, &area);
+    int y = area.y1+before, left = area.x1+80, right = area.x2-5;
+    uint16_t old_line = s_frame[y*s_scr_w+left], new_line = s_frame[y*s_scr_w+right];
+    uk_trend_reveal(chart);
+    lv_refr_now(lv_display_get_default());
+    assert(s_frame[y*s_scr_w+left] != old_line && s_frame[y*s_scr_w+right] == new_line);
+    range_advance(UK_REVEAL_MS+1);
+    lv_refr_now(lv_display_get_default());
+    assert(s_frame[y*s_scr_w+left] == old_line);
     s_range_announcements = 0;
     uk_trend_set_range(chart, 0, 100);
     assert(((lv_chart_t *)chart)->ymax[0] == 200 &&

@@ -79,10 +79,14 @@ static void overlay_assert_opening(lv_obj_t *surface, const char *name)
     overlay_wait(48);
     lv_opa_t alpha = lv_obj_get_style_opa(surface, 0);
     assert(alpha > LV_OPA_TRANSP && alpha < LV_OPA_COVER);
+    bool detail = !strcmp(name, "detail");
+    lv_obj_t *panel = detail ? lv_obj_get_child(surface, 0) : surface;
+    assert(lv_obj_get_style_translate_x(panel, 0) || lv_obj_get_style_translate_y(panel, 0));
     snprintf(frame, sizeof frame, "overlay-%s-open-mid", name);
     overlay_frame(frame, false);
     overlay_wait(180);
     assert(lv_obj_get_style_opa(surface, 0) == LV_OPA_COVER);
+    assert(!lv_obj_get_style_translate_x(panel, 0) && !lv_obj_get_style_translate_y(panel, 0));
     snprintf(frame, sizeof frame, "overlay-%s-open-stable", name);
     overlay_frame(frame, true);
 }
@@ -224,8 +228,32 @@ static void verify_overlay_motion(lv_indev_t *pointer)
     overlay_text(pointer, "设置");
     lv_obj_t *diagnostics = overlay_surface("设置与诊断", false);
     overlay_assert_opening(diagnostics, "diagnostics");
+    lv_obj_t *button = lv_obj_get_parent(visible_text_clickable(diagnostics, "动效预览"));
+    lv_obj_t *row = lv_obj_get_parent(button);
+    lv_obj_t *body = lv_obj_get_parent(row);
+    uint32_t children = lv_obj_get_child_count(body);
+    overlay_pointer(pointer, button);
+    assert(lv_obj_get_child_count(body) == children+1);
+    lv_obj_t *stage = lv_obj_get_child(body, lv_obj_get_index(row)+1);
+    const unsigned intervals[] = {840, 1600, 2140, 800, 760, 1200};
+    const char *scenes[] = {"preview-title", "preview-player", "preview-crt", "preview-wake", "preview-controls", "preview-sheet"};
+    uint32_t last_hash = 0;
+    for (unsigned i=0; i<sizeof intervals/sizeof intervals[0]; i++) {
+        overlay_wait(intervals[i]);
+        overlay_frame(scenes[i], false);
+        lv_area_t a;
+        assert(visible_click_area(stage, &a));
+        uint32_t hash = 2166136261u;
+        for (int y=a.y1; y<=a.y2; y++)
+            for (int x=a.x1; x<=a.x2; x++) hash=(hash^s_frame[y*s_scr_w+x])*16777619u;
+        assert(hash != last_hash);
+        last_hash = hash;
+    }
+    overlay_pointer(pointer, button);
+    assert(lv_obj_get_child_count(body) == children+1);
     /* Rapid reversal follows current opacity, without jumping to a fixed start. */
     overlay_text(pointer, "返回");
+    assert(lv_obj_get_child_count(body) == children);
     overlay_wait(40);
     lv_opa_t before = lv_obj_get_style_opa(diagnostics, 0);
     assert(before > 0 && before < LV_OPA_COVER);
@@ -254,6 +282,15 @@ static void verify_overlay_motion(lv_indev_t *pointer)
     overlay_text(pointer, "PREVIEW-LAN");
     lv_obj_t *wifi = overlay_surface("接入 Wi-Fi", false);
     overlay_assert_opening(wifi, "wifi");
+    s_scan_busy = true;
+    overlay_wait(500);
+    lv_obj_t *spin = find_widget(wifi, &lv_spinner_class);
+    lv_area_t spinner_bounds;
+    assert(spin && visible_click_area(spin, &spinner_bounds));
+    overlay_frame("wifi-scan-active", true);
+    s_scan_busy = false;
+    overlay_wait(500);
+    assert(!find_widget(wifi, &lv_spinner_class));
     overlay_text(pointer, "网络");
     assert(fnos_ui_page() == 3);
     assert(visible_text(lv_screen_active(), "接入 Wi-Fi"));

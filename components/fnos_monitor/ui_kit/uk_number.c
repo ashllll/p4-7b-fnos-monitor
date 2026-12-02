@@ -6,6 +6,7 @@
 #include "src/misc/lv_text_private.h"
 #include "src/misc/lv_area_private.h"
 #include <string.h>
+#include <stdlib.h>
 #include <math.h>
 
 typedef struct glyph_layer {
@@ -154,7 +155,7 @@ static bool sample_layers(number_label_t *n, uint32_t elapsed, bool *settled)
         int32_t oa=(int32_t)(LV_OPA_COVER*LV_CLAMP(0.f,g->alpha,1.f));
         int32_t ob=(int32_t)lroundf(radius*(1.f-LV_CLAMP(0.f,g->alpha,1.f)));
         uint32_t local=elapsed<=g->delay ? 0 : elapsed-g->delay;
-        /* With the default zero stagger, one exponential serves all glyphs. */
+        /* Paired glyphs at the same local time share one response. */
         if (local!=sampled) { response=local>=n->duration ? (uk_spring_response_t){0} : uk_spring_response(local,n->duration); sampled=local; }
         g->x=uk_spring_value(g->from_x,g->from_vx,g->to_x,response,&g->vx);
         g->y=uk_spring_value(g->from_y,g->from_vy,g->to_y,response,&g->vy);
@@ -166,7 +167,7 @@ static bool sample_layers(number_label_t *n, uint32_t elapsed, bool *settled)
         if (nx!=ox || ny!=oy || na!=oa || nb!=ob) changed=true;
         int32_t tx=(int32_t)lroundf(g->to_x), ty=(int32_t)lroundf(g->to_y);
         int32_t ta=(int32_t)(LV_OPA_COVER*LV_CLAMP(0.f,g->to_alpha,1.f));
-        if (local<=g->delay || nx!=tx || ny!=ty || na!=ta ||
+        if (elapsed<=g->delay || nx!=tx || ny!=ty || na!=ta ||
             fabsf(g->vx)>.02f || fabsf(g->vy)>.02f || fabsf(g->va)>.001f) done=false;
     }
     if (settled) *settled=done;
@@ -299,6 +300,11 @@ void uk_number_set_text(lv_obj_t *obj, const char *text, bool animate)
         else slot=&g->next;
     }
     float distance=(float)lv_font_get_line_height(font)*UK_NUMBER_TRAVEL_PCT/100;
+    char *old_unit, *new_unit;
+    double old_value = strtod(old, &old_unit);
+    double new_value = strtod(text, &new_unit);
+    if (old_unit != old && new_unit != text && !strcmp(old_unit, new_unit) && new_value > old_value)
+        distance = -distance;
     /* Preserve every presented layer during retargeting, including a partially
        faded incoming glyph. No queue of logical values and no restart jump. */
     for (glyph_layer_t *g=n->layers;g;g=g->next) {
@@ -321,8 +327,7 @@ void uk_number_set_text(lv_obj_t *obj, const char *text, bool animate)
         uint32_t delay=0;
         if (changing) {
 #if UK_NUMBER_STAGGER_MS > 0 && UK_NUMBER_MAX_STAGGER_MS > 0
-            delay=LV_MIN(changed*UK_NUMBER_STAGGER_MS,UK_NUMBER_MAX_STAGGER_MS);
-            changed++;
+            delay=++changed;
 #endif
         }
         if (!found) found=add_layer(n,key,cp,x,-distance,0);
@@ -333,9 +338,15 @@ void uk_number_set_text(lv_obj_t *obj, const char *text, bool animate)
         /* Pair the outgoing digit with its incoming digit's delay. */
         for (glyph_layer_t *g=n->layers;g;g=g->next)
             if (g->key==key && g!=found) g->delay=delay;
-        max_delay=LV_MAX(max_delay,delay);
+
         key++; x+=lv_font_get_glyph_width(font,cp,next)+spacing;
     }
+#if UK_NUMBER_STAGGER_MS > 0 && UK_NUMBER_MAX_STAGGER_MS > 0
+    for (glyph_layer_t *g=n->layers;g;g=g->next) {
+        if (g->delay) g->delay=LV_MIN((changed-g->delay)*UK_NUMBER_STAGGER_MS,UK_NUMBER_MAX_STAGGER_MS);
+        max_delay=LV_MAX(max_delay,g->delay);
+    }
+#endif
     n->duration=motion_period_ms;
     n->span=n->duration+max_delay; n->started=lv_tick_get(); n->active=true;
     lv_label_set_text(obj,text); /* Public text is always the actual latest reading. */
@@ -457,6 +468,12 @@ void uk_number_selfcheck(lv_obj_t *parent)
     number_label_t *n=(number_label_t *)o;
     assert(n->active);
     assert(n->duration==UK_NUMBER_MS);
+    if (UK_NUMBER_TRAVEL_PCT) {
+        bool incoming=false;
+        for (glyph_layer_t *g=n->layers;g;g=g->next)
+            if (g->cp=='6' && g->from_alpha==0) { assert(g->from_y>0); incoming=true; }
+        assert(incoming);
+    }
     sample_layers(n,n->duration/3,NULL);
     n->started=lv_tick_get()-n->duration/3;
     glyph_layer_t *before=n->layers;
@@ -472,6 +489,17 @@ void uk_number_selfcheck(lv_obj_t *parent)
     uk_number_settle(o); assert(!n->active && !strcmp(lv_label_get_text(o),"100"));
     uk_number_set_text(o,"99",true); assert(!n->active && !strcmp(lv_label_get_text(o),"99"));
     lv_obj_set_width(o,200);
+    uk_number_set_text(o,"100",false);
+    uk_number_set_text(o,"89",true);
+    bool tens=false, ones=false;
+    for (glyph_layer_t *g=n->layers;g;g=g->next) {
+        if (g->cp=='8') {
+            assert(g->from_y<=0 && g->delay==LV_MIN(UK_NUMBER_STAGGER_MS,UK_NUMBER_MAX_STAGGER_MS));
+            tens=true;
+        }
+        if (g->cp=='9') { assert(g->from_y<=0 && g->delay==0); ones=true; }
+    }
+    assert(tens && ones);
     uk_number_set_text(o,"100",false);
     uk_test_alloc_fail_after(0); uk_number_set_text(o,"101",true);
     assert(uk_test_alloc_was_triggered() && !n->active && !strcmp(lv_label_get_text(o),"101"));

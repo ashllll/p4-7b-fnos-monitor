@@ -122,7 +122,7 @@ static struct {
     lv_obj_t *nav_badge_box;
     lv_obj_t *nav_lbl[FNOS_UI_PAGE_COUNT];
     lv_obj_t *nav_icon[FNOS_UI_PAGE_COUNT];
-    lv_obj_t *nav_mark[FNOS_UI_PAGE_COUNT];
+    lv_obj_t *nav_mark[FNOS_UI_PAGE_COUNT], *nav_tracer;
     /* 顶栏 */
     lv_obj_t *h_date, *h_clock, *h_fresh, *h_chip, *h_bars[4];
     lv_obj_t *overview_note;
@@ -715,7 +715,21 @@ static void foot_band_cb(lv_event_t *e) { (void)e; fnos_ui_set_page(5); }
 /* Seven persistent surfaces share the existing LVGL scheduler and damping path. */
 typedef struct { lv_obj_t *obj; bool visible, active; } overlay_fade_t;
 static overlay_fade_t s_overlay_fades[7];
-static lv_obj_t *s_overlay_guard;
+static lv_obj_t *s_overlay_guard, *s_held_nav;
+static int32_t s_hold_progress;
+static lv_obj_t *s_motion_preview;
+static lv_point_t s_detail_entry;
+
+static void motion_preview_cb(lv_event_t *e)
+{
+    lv_obj_t *row = lv_obj_get_parent(lv_event_get_current_target(e));
+    if (!s_motion_preview) {
+        s_motion_preview = uk_motion_preview_create(lv_obj_get_parent(row));
+        if (!s_motion_preview) return;
+        lv_obj_move_to_index(s_motion_preview, lv_obj_get_index(row)+1);
+    }
+    uk_motion_preview_play(s_motion_preview);
+}
 
 static bool overlay_busy(void)
 {
@@ -739,18 +753,24 @@ static void overlay_guard_sync(void)
     }
 }
 
-static void overlay_finish(overlay_fade_t *fade)
-{
-    fade->active = false;
-    lv_obj_set_style_opa(fade->obj, fade->visible ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
-    show(fade->obj, fade->visible);
-    overlay_guard_sync();
-}
-
 static void overlay_exec(void *var, int32_t value)
 {
     overlay_fade_t *fade = var;
     lv_obj_set_style_opa(fade->obj, (lv_opa_t)value, 0);
+    lv_obj_t *panel = fade->obj == s_ui.detail_mask ? s_ui.detail_card : fade->obj;
+    int32_t offset = (LV_OPA_COVER - value) * UK_S4 / LV_OPA_COVER;
+    if (fade->obj == s_ui.detail_mask) {
+        lv_obj_set_style_translate_x(panel, s_detail_entry.x*(LV_OPA_COVER-value)/LV_OPA_COVER, 0);
+        lv_obj_set_style_translate_y(panel, s_detail_entry.y*(LV_OPA_COVER-value)/LV_OPA_COVER, 0);
+    } else lv_obj_set_style_translate_y(panel, offset, 0);
+}
+
+static void overlay_finish(overlay_fade_t *fade)
+{
+    fade->active = false;
+    overlay_exec(fade, fade->visible ? LV_OPA_COVER : LV_OPA_TRANSP);
+    show(fade->obj, fade->visible);
+    overlay_guard_sync();
 }
 
 static void overlay_done(lv_anim_t *anim) { overlay_finish(anim->var); }
@@ -812,6 +832,10 @@ static void overlay_settle(void)
 static void p3_overlay_sync(void)
 {
     if (!s_ui.p3_note) return;
+    if (!s_diagnostics && s_motion_preview) {
+        lv_obj_delete(s_motion_preview);
+        s_motion_preview = NULL;
+    }
     bool any = s_diagnostics || s_pair_open || s_wifi_open;
     const lv_font_t *clock_font = any ? UK_FONT_NUM_20 : UK_FONT_NUM_32;
     lv_obj_set_style_text_font(s_ui.h_clock, clock_font, 0);
@@ -847,6 +871,7 @@ static void motion_toggle_cb(lv_event_t *e)
     if (motion_reduced()) {
         fnos_ui_motion_settle();
         uk_anim_settle(s_ui.screen);
+        if (s_motion_preview) uk_motion_preview_play(s_motion_preview);
     }
     theme_apply();
     set_txt(s_ui.agent_detail[UI_AGENT_ROWS - 1], "%s", motion_reduced() ? "精简" : "完整");
@@ -1001,6 +1026,8 @@ static void nav_icon_draw(lv_event_t *e)
     lv_obj_get_coords(box, &bounds);
     int32_t size = LV_MIN(lv_area_get_width(&bounds), lv_area_get_height(&bounds));
     if (size <= 0) return;
+    if (!motion_reduced() && lv_obj_get_parent(box) == s_held_nav)
+        size = LV_MAX(1, size-UK_S1);
     int32_t x = bounds.x1 + (lv_area_get_width(&bounds) - size) / 2;
     int32_t y = bounds.y1 + (lv_area_get_height(&bounds) - size) / 2;
     lv_draw_line_dsc_t line;
@@ -1111,7 +1138,7 @@ static void theme_apply(void)
         lv_obj_set_style_radius(b, UK_RADIUS, 0);
         if (s_ui.nav_mark[i]) {
             lv_obj_set_style_shadow_opa(s_ui.nav_mark[i], 0, 0);
-            show(s_ui.nav_mark[i], on);
+            show(s_ui.nav_mark[i], on && lv_obj_has_flag(s_ui.nav_tracer, LV_OBJ_FLAG_HIDDEN));
         }
         /* Accent text is checked against the selected surface by the preview audit. */
         if (s_ui.nav_icon[i]) {
@@ -1138,6 +1165,47 @@ static void theme_apply(void)
     }
 }
 
+static void nav_hold_step(void *button, int32_t progress)
+{
+    s_hold_progress = progress;
+    lv_obj_invalidate(button);
+}
+
+static void nav_hold_cb(lv_event_t *e)
+{
+    lv_obj_t *button = lv_event_get_current_target(e);
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_DRAW_POST) {
+        if (s_held_nav != button || motion_reduced() || !s_hold_progress) return;
+        lv_area_t box;
+        lv_obj_get_content_coords(button, &box);
+        int center = (box.x1+box.x2)/2;
+        int half = lv_area_get_width(&box) * s_hold_progress / 240;
+        box.x1 = center-half;
+        box.x2 = center+half;
+        box.y1 = box.y2-1;
+        lv_draw_rect_dsc_t d;
+        lv_draw_rect_dsc_init(&d);
+        d.bg_color = uk_c(UK_BLUE_TXT);
+        lv_draw_rect(lv_event_get_layer(e), &d, &box);
+    } else if (code == LV_EVENT_PRESSED && !motion_reduced()) {
+        s_held_nav = button;
+        s_hold_progress = 0;
+        lv_anim_t a;
+        lv_anim_init(&a);
+        lv_anim_set_var(&a, button);
+        lv_anim_set_values(&a, 0, 100);
+        lv_anim_set_delay(&a, 140);
+        lv_anim_set_duration(&a, 420);
+        lv_anim_set_exec_cb(&a, nav_hold_step);
+        lv_anim_start(&a);
+    } else if ((code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) && s_held_nav == button) {
+        lv_anim_delete(button, nav_hold_step);
+        s_held_nav = NULL;
+        nav_hold_step(button, 0);
+    }
+}
+
 static void build_rail(lv_obj_t *rail)
 {
     s_ui.rail = rail;
@@ -1156,6 +1224,7 @@ static void build_rail(lv_obj_t *rail)
         /* A press acknowledges input immediately without moving the dock. */
         lv_obj_set_style_bg_color(b, uk_c(UK_NAV_SEL), LV_STATE_PRESSED);
         lv_obj_set_style_border_opa(b, UK_FOCUS_RING_OPA, LV_STATE_PRESSED);
+        lv_obj_add_event_cb(b, nav_hold_cb, LV_EVENT_ALL, NULL);
         s_ui.nav[i] = b;
         s_ui.nav_mark[i] = icon_px(b, UK_S5, UK_S1, 1);
         lv_obj_add_flag(s_ui.nav_mark[i], LV_OBJ_FLAG_IGNORE_LAYOUT);
@@ -1169,6 +1238,9 @@ static void build_rail(lv_obj_t *rail)
         not_clickable(s_ui.nav_lbl[i]);
         lv_obj_add_event_cb(b, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
     }
+    s_ui.nav_tracer = icon_px(rail, UK_S5, UK_S1, UK_S1);
+    lv_obj_add_flag(s_ui.nav_tracer, LV_OBJ_FLAG_FLOATING | LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_style_bg_color(s_ui.nav_tracer, uk_c(UK_BLUE_TXT), 0);
     /* 配对不再占一格导航（它不是一页）：入口在顶栏，见 build_header。
        告警角标：默认页看不到告警带，入口本身必须能报数（05-limits 8 条事件）。 */
     s_ui.nav_badge_box = lv_obj_create(s_ui.nav[FNOS_UI_PAGE_COUNT - 1]);
@@ -1664,6 +1736,8 @@ static void entity_open_row(uk_row_t *row)
     /* 先把行上的内容整段抄走：page_motion_settle() 可能同步跑 refresh()，
        rows_sync() 会删掉当前行，之后再读 row 就是已释放内存。
        不能用定长 snprintf——长名字会在 UTF-8 中间截断，屏上出现乱码。 */
+    lv_area_t source;
+    lv_obj_get_coords(row->row, &source);
     const char *p1 = lv_label_get_text(row->name1);
     const char *p2 = lv_label_get_text(row->name2);
     const char *pv = lv_label_get_text(row->val);
@@ -1744,6 +1818,9 @@ static void entity_open_row(uk_row_t *row)
     bool wide = w >= UK_DETAIL_WIDTH + UK_LIST_MIN_WIDTH;
     lv_obj_set_width(s_ui.detail_card, wide ? UK_DETAIL_WIDTH : LV_PCT(100));
     lv_obj_set_flex_align(s_ui.detail_mask, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+    int32_t dest_x = wide ? workspace.x2-UK_DETAIL_WIDTH/2 : (workspace.x1+workspace.x2)/2;
+    s_detail_entry.x = LV_CLAMP(-UK_S6, ((source.x1+source.x2)/2-dest_x)/6, UK_S6);
+    s_detail_entry.y = LV_CLAMP(-UK_S6, (source.y1+source.y2-workspace.y1-workspace.y2)/12, UK_S6);
     overlay_target(s_ui.detail_mask, true);
     lv_obj_scroll_to_y(uk_card_body(s_ui.detail_card), 0, LV_ANIM_OFF);
 }
@@ -2317,6 +2394,8 @@ static void build_p3(lv_obj_t *page)
         lv_obj_add_event_cb(wifi_entry, wifi_btn_cb, LV_EVENT_CLICKED, NULL);
         lv_obj_t *pair_entry = flex_btn(ent, "设备配对", BTN_SECONDARY, UK_FONT_CJK_16, 0);
         lv_obj_add_event_cb(pair_entry, pair_btn_cb, LV_EVENT_CLICKED, NULL);
+        lv_obj_t *preview = flex_btn(ent, "动效预览", BTN_SECONDARY, UK_FONT_CJK_16, 0);
+        lv_obj_add_event_cb(preview, motion_preview_cb, LV_EVENT_CLICKED, NULL);
         uk_hairline(body);
         lv_point_t key_size;
         lv_text_get_size(&key_size, "固件内存", UK_FONT_CJK_16, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
@@ -3082,6 +3161,31 @@ static void field_focus(lv_obj_t *box, bool on)
     lv_obj_set_style_border_width(box, on ? 2 : 1, 0);
 }
 
+static lv_obj_t *s_scan_spinner;
+
+static void wifi_scan_spinner(bool scanning)
+{
+    if (!scanning || motion_reduced()) {
+        if (s_scan_spinner) {
+            lv_obj_delete(s_scan_spinner);
+            s_scan_spinner = NULL;
+            lv_obj_set_style_pad_left(s_ui.wifi_list_hint, 0, 0);
+        }
+        return;
+    }
+    if (s_scan_spinner) return;
+    s_scan_spinner = lv_spinner_create(s_ui.wifi_list_hint);
+    if (!s_scan_spinner) return;
+    lv_obj_remove_flag(s_scan_spinner, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(s_scan_spinner, 12, 12);
+    lv_obj_set_style_pad_all(s_scan_spinner, 0, 0);
+    lv_obj_set_style_arc_width(s_scan_spinner, 2, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(s_scan_spinner, 2, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(s_scan_spinner, uk_c(UK_BLUE_TXT), LV_PART_INDICATOR);
+    lv_obj_set_style_pad_left(s_ui.wifi_list_hint, UK_S4, 0);
+    lv_obj_align(s_scan_spinner, LV_ALIGN_LEFT_MID, -UK_S4, 0);
+}
+
 static void wifi_set_stage(int st)
 {
     static const char *const steps[] = { "1 / 3 · 选择网络", "2 / 3 · 连接凭据", "3 / 3 · 接入结果" };
@@ -3092,6 +3196,7 @@ static void wifi_set_stage(int st)
         s_wifi_reveal = false;
         wifi_render_input();
     }
+    if (st != WIFI_ST_SCAN) wifi_scan_spinner(false);
     s_wifi_stage = st;
     s_wifi_err[0] = 0;
     bool scan = (st == WIFI_ST_SCAN), pass = (st == WIFI_ST_PASS), link = (st == WIFI_ST_LINK);
@@ -3238,7 +3343,7 @@ static void wifi_build(lv_obj_t *page)
 
 static void wifi_show(bool on)
 {
-    if (!on) wifi_clear_password();
+    if (!on) { wifi_clear_password(); wifi_scan_spinner(false); }
     if (on) page_motion_settle();
     s_wifi_open = on;
     if (!s_ui.wifi_card) return;
@@ -3336,7 +3441,9 @@ static void wifi_fill_list(void)
     pool_layout(&s_wifi_ap_n, &s_wifi_ap_w, &s_wifi_ap_h, n, s_ui.wifi_ap_pool, 860, false, NULL);
 
     if (!s_ui.wifi_list_hint) return;
-    if (fnos_net_scan_busy())        set_txt(s_ui.wifi_list_hint, "%s", "正在扫描…");
+    bool scanning = fnos_net_scan_busy();
+    wifi_scan_spinner(scanning);
+    if (scanning)                    set_txt(s_ui.wifi_list_hint, "%s", "正在扫描…");
     else if (fnos_net_scan_failed()) set_txt(s_ui.wifi_list_hint, "%s",
                                              "扫描没成功：Wi-Fi 还没起好，点「重新扫描」再试一次");
     else if (n == 0)                 set_txt(s_ui.wifi_list_hint, "%s",
@@ -3918,6 +4025,13 @@ static void pair_refresh(void)
     previous_stage = stage;
 }
 
+static void hint_wobble(void *label, int32_t phase)
+{
+    float t = phase / 100.f;
+    int32_t x = (int32_t)lroundf(UK_S2 * (1.f-t) * sinf(t*12.56637f));
+    lv_obj_set_style_translate_x(label, x, 0);
+}
+
 /* 数字键盘：0..9 追加、10 退格、11 提交。 */
 static void pair_pad_cb(lv_event_t *e)
 {
@@ -3935,6 +4049,15 @@ static void pair_pad_cb(lv_event_t *e)
             snprintf(s_pair_hint, sizeof s_pair_hint, "配对码是 6 位数字，还差 %d 位",
                      PAIR_CODE_LEN - s_pair_len);
             s_pair_hint_stage = PST_CODE;
+            if (!motion_reduced()) {
+                lv_anim_t a;
+                lv_anim_init(&a);
+                lv_anim_set_var(&a, s_ui.pair_code_sub);
+                lv_anim_set_values(&a, 0, 100);
+                lv_anim_set_exec_cb(&a, hint_wobble);
+                lv_anim_set_duration(&a, UK_REVEAL_MS);
+                if (!lv_anim_start(&a)) hint_wobble(s_ui.pair_code_sub, 100);
+            }
         } else {
             fnos_pair_begin(s_pair_code);
             /* 码本身留着：核对指纹那一步要能看见"我提交的是哪 6 位"，
@@ -7066,6 +7189,26 @@ static void motion_paint(void)
 #ifdef CONFIG_FNOS_UI_PERF_BENCH
     int64_t paint_us = esp_timer_get_time();
 #endif
+    lv_obj_t *rail = s_ui.rail;
+    lv_area_t bounds;
+    lv_obj_get_content_coords(rail, &bounds);
+    bool side = lv_obj_get_style_flex_flow(rail, 0) == LV_FLEX_FLOW_COLUMN;
+    lv_area_t a, b;
+    lv_obj_get_coords(s_ui.nav[s_motion.from], &a);
+    lv_obj_get_coords(s_ui.nav[s_motion.to], &b);
+    int32_t span = side ? b.y1-a.y1 : b.x1-a.x1;
+    int32_t center = (side ? a.y1+a.y2 : a.x1+a.x2)/2;
+    center += span * travel / s_motion.width;
+    int32_t stretch = UK_S4 * 4 * travel * (s_motion.width-travel) /
+                      (s_motion.width*s_motion.width);
+    int32_t length = UK_S5 + stretch;
+    lv_obj_set_size(s_ui.nav_tracer, side ? UK_S1/2 : length, side ? length : UK_S1);
+    lv_obj_set_pos(s_ui.nav_tracer,
+        side ? a.x1-bounds.x1 : center-bounds.x1-length/2,
+        side ? center-bounds.y1-length/2 : a.y2-bounds.y1-2*UK_S1);
+    bool tracing = travel > 0 && travel < s_motion.width;
+    show(s_ui.nav_tracer, tracing);
+    show(s_ui.nav_mark[s_page], !tracing && !s_pair_open);
     int32_t previous = s_motion.painted == INT32_MIN ? 0 : s_motion.painted;
     int32_t left = s_motion.direction > 0 ? s_motion.width - travel : 0;
     lv_obj_t *from = s_ui.page[s_motion.from], *to = s_ui.page[s_motion.to];
@@ -7167,6 +7310,9 @@ static void motion_finish(void)
 #ifdef CONFIG_FNOS_UI_PERF_BENCH
     int64_t seg0 = esp_timer_get_time();
 #endif
+    show(s_ui.nav_tracer, false);
+    if (s_page >= 0 && s_page < FNOS_UI_PAGE_COUNT)
+        show(s_ui.nav_mark[s_page], !s_pair_open);
     s_motion.active = false;
     s_motion.velocity = 0;
     uk_trend_set_page_motion(false);
@@ -7332,6 +7478,11 @@ static void motion_prepare(int from, int to, int direction)
     fnos_perf_layout_window(1);
 #endif
     page_layout(to);
+    if (to == 0) {
+        uk_trend_reveal(s_ui.overview_resource[0].chart);
+        uk_trend_reveal(s_ui.overview_resource[1].chart);
+        uk_trend_reveal(s_ui.overview_temp_history);
+    } else if (to == 2) uk_trend_reveal(s_ui.tr_net);
 #ifdef CONFIG_FNOS_UI_PERF_BENCH
     fnos_perf_note_prep_page((uint32_t)(esp_timer_get_time() - layout_at));
     fnos_perf_layout_window(0);

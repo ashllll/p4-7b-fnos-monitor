@@ -186,12 +186,12 @@ menu "fnOS monitor"
         config FNOS_UI_NUMBER_STAGGER_MS
             int "Numeric changed-position stagger (ms)"
             range 0 100
-            default 0
+            default 14
 
         config FNOS_UI_NUMBER_MAX_STAGGER_MS
             int "Maximum total numeric stagger (ms)"
             range 0 200
-            default 0
+            default 42
 
         config FNOS_UI_NUMBER_TRAVEL_PCT
             int "Numeric travel (% of font line height)"
