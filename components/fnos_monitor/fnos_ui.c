@@ -99,7 +99,7 @@ typedef struct {
 #define PAIR_STEPS      3
 
 /* ── 板上配网卡的几何与状态（定义在 s_ui 之前：结构体里要按这些尺寸开数组） ── */
-#define WIFI_AP_ROWS  7          /* 扫描列表一屏显示几条（按信号取前 7） */
+#define WIFI_AP_ROWS  7          /* 一屏大约能看到几条；列表按扫描结果建行到 FNOS_AP_MAX，池可滚动（审计 B32） */
 #define WIFI_KB_KEYS  40         /* 10 + 10 + 9 + 9 + 2 */
 #define WIFI_PW_MAX   63         /* WPA2 口令最长 63 个 ASCII 字符 */
 #define WIFI_SSID_MAX 32
@@ -209,7 +209,7 @@ static struct {
     lv_obj_t *wifi_btn, *wifi_btn_lbl;       /* 顶栏那颗常驻按钮 */
     lv_obj_t *wifi_card, *wifi_title, *wifi_hint, *wifi_list_hint;
     lv_obj_t *wifi_ap_pool;                  /* 扫描结果：一列行的自适应池 */
-    uk_row_t *wifi_ap_row[WIFI_AP_ROWS];
+    uk_row_t *wifi_ap_row[FNOS_AP_MAX];   /* 审计 B32：行跟着扫描结果建，不按型号或屏高裁 */
     int       wifi_ap_made;
     lv_obj_t *wifi_foot;                     /* 底部一行：各阶段的键都建在这里，按阶段显隐 */
     lv_obj_t *wifi_input_panel, *wifi_ssid_box, *wifi_ssid_lbl;
@@ -3242,7 +3242,7 @@ static void wifi_build(lv_obj_t *page)
     /* ── ① 扫描：网络行（整行可点） + 一句说明 + 底部三键 ─────────────── */
     s_ui.wifi_ap_pool = uk_pool_create(body, 860);     /* 一列：SSID 不做缩写 */
     s_ui.wifi_ap_made = 0;
-    for (int i = 0; i < WIFI_AP_ROWS; i++) s_ui.wifi_ap_row[i] = NULL;
+    for (int i = 0; i < FNOS_AP_MAX; i++) s_ui.wifi_ap_row[i] = NULL;
 
     s_ui.wifi_list_hint = uk_label(body, UK_FONT_CJK_12, UK_T3, "正在扫描…");
     lv_obj_set_width(s_ui.wifi_list_hint, LV_PCT(100));
@@ -3396,17 +3396,25 @@ static const char *wifi_stage_hint(void)
                              : "输入这个网络的口令（区分大小写）";
     case WIFI_ST_LINK:
         return "用刚填的凭据连过去，成功后会写进板子的 NVS，下次开机自动连";
-    default:
+    default: {
+        static char scan_hint[128];   /* 审计 B32：超过一屏时给出真实条数并提示可滚动 */
+        fnos_ap_t probe[FNOS_AP_MAX];
+        int got = fnos_net_scan_results(probe, FNOS_AP_MAX);
+        if (got > WIFI_AP_ROWS) {
+            snprintf(scan_hint, sizeof scan_hint,
+                     "板子的 Wi-Fi 是 2.4G，这里只列 2.4G 的网络（按信号从强到弱，共 %d 个，上下滑动看全）", got);
+            return scan_hint;
+        }
         return "板子的 Wi-Fi 是 2.4G，所以这里只列 2.4G 的网络（按信号从强到弱）";
+    }
     }
 }
 
-/* 扫描列表：行数固定建好（WIFI_AP_ROWS 行），用不上的隐藏 —— 与页面其他列表同规矩 */
+/* 扫描列表：按实际结果建行（上限 FNOS_AP_MAX，池可滚动），不再截成固定 7 行（审计 B32） */
 static void wifi_fill_list(void)
 {
     fnos_ap_t aps[FNOS_AP_MAX];
     int n = fnos_net_scan_results(aps, FNOS_AP_MAX);
-    if (n > WIFI_AP_ROWS) n = WIFI_AP_ROWS;
     if (n > s_ui.wifi_ap_made) {                     /* 按需建行：事件回调只认行下标 */
         for (int i = s_ui.wifi_ap_made; i < n; i++) {
             uk_row_t *r = uk_row_create(s_ui.wifi_ap_pool, true, false);
@@ -3428,7 +3436,7 @@ static void wifi_fill_list(void)
         }
         s_ui.wifi_ap_made = n;
     } else if (n < s_ui.wifi_ap_made) {
-        row_trim(s_ui.wifi_ap_row, &s_ui.wifi_ap_made, WIFI_AP_ROWS, n);
+        row_trim(s_ui.wifi_ap_row, &s_ui.wifi_ap_made, FNOS_AP_MAX, n);
     }
     for (int i = 0; i < n; i++) {
         const fnos_ap_t *a = &aps[i];
@@ -3554,7 +3562,7 @@ static void wifi_pick(const fnos_ap_t *a)
 static void wifi_ap_cb(lv_event_t *e)
 {
     int slot = (int)(intptr_t)lv_event_get_user_data(e);
-    if (slot < 0 || slot >= WIFI_AP_ROWS || !s_ui.wifi_ap_row[slot]) return;
+    if (slot < 0 || slot >= FNOS_AP_MAX || !s_ui.wifi_ap_row[slot]) return;
     /* 列表按扫描顺序填；扫描结果随时会重排，不能拿建行时的下标直接索引
        重扫后的数组（中间那一小段时间会点错网络）。用行上当前的 SSID 找。 */
     const char *want = lv_label_get_text(s_ui.wifi_ap_row[slot]->name1);
@@ -4229,21 +4237,30 @@ static int s_tgrp_capacity;
 static int        s_tgrp_n;
 /* 分组：temps[] 已按 (dev, ch) 排好（fnos_data.c 的 temp_cmp），同设备必然相邻。
    dn 重名（同型号多块盘）时把 dev 附上 —— 否则用户看到的是"N 份一模一样的行"。 */
+static int64_t s_tgrp_seq, s_tgrp_ts;   /* 审计 B21：分组跟着快照走，同一帧不重算 */
+static int s_temp_hidden;               /* 审计 B23：因内存不足没上屏的设备数 */
 static bool temp_groups(void)
 {
     const fnos_status_t *st = &s_st;
     const int n = st->ntemps;
+    if ((st->source_seq || st->source_ts_ms) && s_tgrp_n > 0 &&
+        st->source_seq == s_tgrp_seq && st->source_ts_ms == s_tgrp_ts)
+        return true;      /* 数据帧没换：沿用上一次分组，不每帧全量重算 */
     for (int i = 0; i < s_tgrp_n; i++) { lv_free(s_tgrp[i].name); s_tgrp[i].name = NULL; }
     s_tgrp_n = 0; /* Old dev pointers belong to the previous snapshot. */
+    s_temp_hidden = 0;
     if (n > s_tgrp_capacity) {
         temp_grp_t *grown = uk_realloc(s_tgrp, (size_t)n * sizeof *grown);
-        if (!grown) return false;
-        memset(grown + s_tgrp_capacity, 0, (n - s_tgrp_capacity) * sizeof *grown);
-        s_tgrp = grown;
-        s_tgrp_capacity = n;
+        if (grown) {
+            memset(grown + s_tgrp_capacity, 0, (n - s_tgrp_capacity) * sizeof *grown);
+            s_tgrp = grown;
+            s_tgrp_capacity = n;
+        }
+        /* 审计 B23：扩容失败不再整页清零——用旧容量继续分组，装不下的设备计数上页脚。 */
     }
     s_tgrp_n = 0;
-    for (int i = 0; i < n; ) {
+    int i = 0;
+    while (i < n && s_tgrp_n < s_tgrp_capacity) {
         temp_grp_t *g = &s_tgrp[s_tgrp_n];
         g->dev   = st->temps[i].dev[0] ? st->temps[i].dev : st->temps[i].ch;
         g->first = i;
@@ -4265,6 +4282,14 @@ static bool temp_groups(void)
         s_tgrp_n++;
         i = j;
     }
+    if (i < n) {                    /* 容量装不下的通道：按设备计数（清单已排序，同设备相邻） */
+        const char *prev = NULL;
+        for (; i < n; i++) {
+            const char *d = st->temps[i].dev[0] ? st->temps[i].dev : st->temps[i].ch;
+            if (!prev || strcmp(d, prev) != 0) s_temp_hidden++;
+            prev = d;
+        }
+    }
     for (int a = 0; a < s_tgrp_n; a++) {
         const fnos_temp_t *ta = &st->temps[s_tgrp[a].first];
         const char *dna = ta->dn[0] ? ta->dn : ta->dev;
@@ -4279,9 +4304,10 @@ static bool temp_groups(void)
         size_t size = strlen(dna) + strlen(suffix) + sizeof " · ";
         s_tgrp[a].name = uk_alloc(size);
         if (!s_tgrp[a].name) {
-            for (int k = 0; k < s_tgrp_n; k++) { lv_free(s_tgrp[k].name); s_tgrp[k].name = NULL; }
-            s_tgrp_n = 0;
-            return false;
+            /* 审计 B23：建到一半没内存——保留已建组，没上屏的设备数进页脚提示。 */
+            for (int k = a; k < s_tgrp_n; k++) s_temp_hidden++;
+            s_tgrp_n = a;
+            break;
         }
         snprintf(s_tgrp[a].name, size, "%s%s%s", dna, suffix[0] ? " · " : "", suffix);
         s_tgrp[a].dup = (same > 1);
@@ -4291,6 +4317,8 @@ static bool temp_groups(void)
         s_tgrp[a].inline_ch = (s_tgrp[a].count == 1 && same == 1 && ta->ch[0]) ? 1 : 0;
 
     }
+    s_tgrp_seq = st->source_seq;
+    s_tgrp_ts = st->source_ts_ms;
     return true;
 }
 
@@ -5697,7 +5725,12 @@ static void inventory_notice(void)
     bool failed = uk_alloc_failed() || missing_kpi;
     show(lv_obj_get_parent(lv_obj_get_parent(s_ui.foot_txt)), failed);
     if (!failed) return;
-    lv_label_set_text_static(s_ui.foot_txt, "界面内存不足 · 部分设备尚未显示");
+    if (s_temp_hidden > 0) {
+        char nb[96];   /* 审计 B23：温度设备被裁时给出具体台数 */
+        snprintf(nb, sizeof nb, "界面内存不足 · %d 台温度设备未显示", s_temp_hidden);
+        lv_label_set_text(s_ui.foot_txt, nb);
+    } else
+        lv_label_set_text_static(s_ui.foot_txt, "界面内存不足 · 部分设备尚未显示");
     lv_obj_set_style_text_color(s_ui.foot_txt, uk_c(UK_WARN), 0);
     lv_obj_set_style_bg_color(s_ui.foot_dot, uk_c(UK_WARN), 0);
 }
@@ -6386,7 +6419,10 @@ static void refresh_body(int page, const fnos_status_t *st, const health_summary
             memset(grown + s_ui.temp_blk_capacity, 0, (nblk - s_ui.temp_blk_capacity) * sizeof *grown);
             s_ui.temp_blk = grown;
             s_ui.temp_blk_capacity = nblk;
-        } else nblk = LV_MIN(nblk, s_ui.temp_blk_made);
+        } else {
+            s_temp_hidden += nblk - LV_MIN(nblk, s_ui.temp_blk_made);   /* 审计 B23 */
+            nblk = LV_MIN(nblk, s_ui.temp_blk_made);
+        }
     }
     for (int i = s_ui.temp_blk_made; i < nblk; i++) temp_blk_build(i);
     /* 设备数变少时**销毁**多余的块（不是隐藏）：池重排会把池里的条目重新显示出来，

@@ -489,8 +489,15 @@ static bool preview_snapshot(fnos_status_t *out)
     if (s_override_status) {
         fnos_status_copy(out,s_override_status);
         /* Undated modern fixtures emit one source sample per simulated poll. */
-        if (s_state != ST_LEGACY && !out->source_ts_ms && !out->source_seq)
-            out->source_ts_ms = 1 + (int64_t)(lv_tick_get() / fnos_data_poll_interval_ms()) * fnos_data_poll_interval_ms();
+        if (s_state != ST_LEGACY && !out->source_seq) {
+            /* 真机契约（ADR-0015）：同一 seq+ts 的重复帧内容不变；UI 的 B21 分组缓存按这个前提复用。
+               自己管序号的夹具（source_seq 非 0）保持原语义；没管序号的每帧领一个新合成序号，
+               否则取快照再改内容的节会拿旧键命中缓存，用上一节的分组渲染新数据。ts 已有值就不动。 */
+            static int64_t s_fixture_seq;
+            out->source_seq = ++s_fixture_seq;
+            if (!out->source_ts_ms)
+                out->source_ts_ms = 1 + (int64_t)(lv_tick_get() / fnos_data_poll_interval_ms()) * fnos_data_poll_interval_ms();
+        }
         return true;
     }
     if (s_state == ST_LOCKBUSY) return true; /* 与数据层锁超时一致：out 保持原值 */
@@ -3622,6 +3629,11 @@ static void verify_temperature_colors(void)
     s_state = ST_HEALTHY;
     fnos_status_t fixture = {0};
     if (!fnos_data_get(&fixture)) abort();
+    /* 本夹具会在循环里改温度内容。真机契约（ADR-0015）：内容变 ⇒ 序号变；
+       这里把继承来的序号清零，交给 preview_snapshot 的合成序号每帧领新号，
+       否则 UI 的 B21 分组缓存会拿旧键命中上一帧分组。 */
+    fixture.source_seq = 0;
+    fixture.source_ts_ms = 0;
     fixture.nmods = 0;
     fixture.ntemps = 3;
     for (int i = 0; i < fixture.ntemps; i++) {
@@ -4760,6 +4772,28 @@ static void verify_wifi(void)
     snapshot("10-wifi-input-limits");
     wifi_click("关闭");
     assert(!strcmp(lv_label_get_text(password_input), "口令"));
+
+    /* 审计 B32：密排扫描列表不能按屏裁 —— 行跟着结果建（上限 FNOS_AP_MAX），
+       超过一屏时提示给真实条数，滚动可达末行。 */
+    wifi_click("Demo");                       /* 顶栏 → 配网卡扫描页 */
+    vtick_advance(500); lv_timer_handler();    /* 让开卡时的 scan_request 先重置替身 */
+    for (int i = 0; i < 20; i++) {
+        snprintf(s_wifi_aps[i].ssid, sizeof s_wifi_aps[i].ssid,
+                 "Net%02d-Corporate-Office-%d", i, i);
+        s_wifi_aps[i].rssi   = (int8_t)(-40 - 2 * i);
+        s_wifi_aps[i].secure = (i % 3) != 0;
+    }
+    s_wifi_ap_n = 20;
+    vtick_advance(500); lv_timer_handler();
+    assert(visible_text_containing(lv_screen_active(), "共 20 个"));
+    lv_obj_t *dense_last = any_text(lv_screen_active(), "Net19-Corporate-Office-19");
+    assert(dense_last);                        /* 第 20 行真的建出来了，不是只画 7 行 */
+    lv_obj_scroll_to_view_recursive(dense_last, LV_ANIM_OFF);
+    lv_obj_update_layout(lv_screen_active());
+    assert(visible_text(lv_screen_active(), "Net19-Corporate-Office-19"));  /* 滚到底看得见 */
+    snapshot("10-wifi-dense");
+    wifi_click("关闭");
+    wifi_stub_reset();
 }
 
 /* First-entry keypad checks must not repair clipping by scrolling to a key. */
