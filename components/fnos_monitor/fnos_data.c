@@ -9,6 +9,7 @@
 // CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC 与 CONFIG_MBEDTLS_DYNAMIC_BUFFER，mbedTLS 的
 // 缓冲改从 PSRAM 走；HTTP 客户端与 cJSON 的缓冲本来就在 PSRAM。
 #include "fnos_data.h"
+#include "fnos_readout.h"
 #include "fnos_net.h"
 #include "fnos_pair.h"
 #if __has_include("fnos_config.h")
@@ -49,6 +50,7 @@
 #endif
 
 static const char *TAG = "fnos_data";
+static fnos_sample_clock_t s_sample_clock;
 
 #ifndef CONFIG_FNOS_POLL_INTERVAL_MS
 #define CONFIG_FNOS_POLL_INTERVAL_MS 200
@@ -176,6 +178,7 @@ static void history_reset(void)
 {
     if (!s_lock || xSemaphoreTake(s_lock,portMAX_DELAY)!=pdTRUE) return;
     s_hist_count=0;
+    s_sample_clock = (fnos_sample_clock_t){0};
     s_hist_reset_seq=s_seq;
     s_hist_backfilled=false;
     s_status.hist_ts_ok=false;
@@ -482,7 +485,8 @@ static void commit_status(const fnos_status_t *st, int http_ms, int status_code)
         return;
     }
     fnos_status_t *dst = &s_status;
-    int64_t previous_recv = dst->recv_ms;
+    bool restart = !dst->online || !s_hist_count;
+    fnos_readings_t previous_readout = dst->readout;
     uint32_t ok = dst->ok_count, fail = dst->fail_count;
     bool hist_ts_ok = dst->hist_ts_ok;
     int hist_span_s = dst->hist_span_s, hist_avg_gap_x10 = dst->hist_avg_gap_x10;
@@ -504,10 +508,14 @@ static void commit_status(const fnos_status_t *st, int http_ms, int status_code)
     dst->fail_ms = 0;
     http_ring_push(http_ms);
 
+    uint32_t interval;
+    if (!fnos_sample_accept(&s_sample_clock, dst, restart, &interval)) {
+        dst->readout = previous_readout;
+        xSemaphoreGive(s_lock);
+        return;
+    }
     int idx = (int)(s_seq % FNOS_HIST_MAX);
-    int64_t interval = dst->recv_ms - previous_recv;
-    s_h_interval[idx] = s_hist_count && previous_recv > 0 && interval > 0 && interval <= UINT32_MAX
-                        ? (uint32_t)interval : 0;
+    s_h_interval[idx] = interval;
     s_h_cpu[idx] = history_module_live(dst, "cpu") ? dst->cpu.pct : NAN;
     s_h_mem[idx] = history_module_live(dst, "mem") ? dst->mem.pct : NAN;
     bool net_live=history_module_live(dst, "net");
@@ -521,6 +529,12 @@ static void commit_status(const fnos_status_t *st, int http_ms, int status_code)
     s_h_ts[idx] = dst->source_ts > 1000000000LL && dst->source_ts < 4000000000LL ? dst->source_ts : 0;
     s_seq++;
     if (s_hist_count < FNOS_HIST_MAX) s_hist_count++;
+    dst->readout = (fnos_readings_t){
+        .cpu = fnos_readout_average(s_h_cpu, s_h_interval, idx, s_hist_count),
+        .rx = fnos_readout_average(s_h_rx, s_h_interval, idx, s_hist_count),
+        .tx = fnos_readout_average(s_h_tx, s_h_interval, idx, s_hist_count),
+        .interval_ms = interval,
+    };
     xSemaphoreGive(s_lock);
 }
 

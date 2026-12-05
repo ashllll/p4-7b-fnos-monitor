@@ -27,14 +27,15 @@
 static const char *TAG = "wifi_cli";
 #define CLI_LINE_MAX 192
 
-static void cmd_shot(void)
+static void cmd_shot(fnos_shot_t kind)
 {
     /* 板上没有快门，相机权限也未必给：像素证据走"LVGL 渲染 → 串口"。
        协议给 tools/shot_pull.py 用：SHOT-BEGIN <w> <h> / 若干行 base64 / SHOT-END。
        512x300 RGB565 = 300 KB，base64 后 400 KB，115200 下约 35 秒——慢但一次能看清版面。 */
     static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    fnos_ui_request_shot();
-    for (int i = 0; i < 300 && !fnos_ui_shot_done(); ++i) vTaskDelay(pdMS_TO_TICKS(10));
+    bool numbers=kind!=FNOS_SHOT_PAGE;
+    fnos_ui_request_shot(kind);
+    for (int i = 0; i < (numbers ? 1600 : 300) && !fnos_ui_shot_done(); ++i) vTaskDelay(pdMS_TO_TICKS(10));
     int w = 0, h = 0;
     const uint8_t *px = fnos_ui_shot_pixels(&w, &h);
     if (!px) {
@@ -51,6 +52,7 @@ static void cmd_shot(void)
     esp_log_level_t kept[KEEP_N];
     for (int i = 0; i < KEEP_N; ++i) kept[i] = esp_log_level_get(keep[i]);
     esp_log_level_set("*", ESP_LOG_NONE);
+    if (numbers) fnos_ui_print_number_shot_times();
     printf("SHOT-BEGIN %d %d\n", w, h);
     const size_t total = (size_t)w * (size_t)h * 2;
     char line[516];
@@ -69,6 +71,7 @@ static void cmd_shot(void)
         }
         line[o] = '\0';
         printf("%s\n", line);
+        vTaskDelay(1); /* The polled UART writer must let the idle task service its watchdog. */
     }
     printf("SHOT-END\n");
     esp_log_level_set("*", root);
@@ -84,7 +87,7 @@ static void usage(void)
            "  wifi clear                    清掉保存的凭据（退回出厂默认）\n"
            "  page <0-5>                    切页：总览/存储/网络/系统/温度/告警（实机验收用）\n"
            "  temp <n>                      切到温度页并展开第 n 台设备（0 起）的通道网格\n"
-           "  shot [pair|detail]            截图：当前页渲染成 512x300 RGB565 经串口吐出；\n"
+           "  shot [pair|detail|numbers|rx|tx|trend]            截图：当前页渲染成 512x300 RGB565 经串口吐出；\n"
            "                                pair 先摊开配对卡，detail 先开当前页第一行的详情\n"
            "  tls                           HTTPS 自检：明文取证书 + 用证书探一次 /health\n"
            "  bench help                    触控/渲染台架（合成手势 + 计数器；仅带台架的固件有）\n"
@@ -205,11 +208,15 @@ static void handle(char *line)
         char *what = line + 4;
         while (*what == ' ' || *what == '\t') what++;
         int kind = -1;
+        if (!strcmp(what,"numbers")) { cmd_shot(FNOS_SHOT_CPU); return; }
+        if (!strcmp(what,"rx")) { cmd_shot(FNOS_SHOT_RX); return; }
+        if (!strcmp(what,"trend")) { cmd_shot(FNOS_SHOT_TREND); return; }
+        if (!strcmp(what,"tx")) { cmd_shot(FNOS_SHOT_TX); return; }
         if (*what == '\0') kind = -1;
         else if (!strcmp(what, "pair")) kind = 0;
         else if (!strcmp(what, "detail")) kind = 1;
         else {
-            printf("用法：shot [pair|detail]（pair=配对卡，detail=当前页第一行的详情，"
+            printf("用法：shot [pair|detail|numbers|rx|tx|trend]（pair=配对卡，detail=当前页第一行的详情，"
                    "先 page 1/2/3 选好页）\n");
             return;
         }
@@ -218,7 +225,7 @@ static void handle(char *line)
             vTaskDelay(pdMS_TO_TICKS(800));      /* 覆盖层淡入 + 布局落定 */
             printf("覆盖层已摊开（%s），开始截图…\n", what);
         }
-        cmd_shot();
+        cmd_shot(FNOS_SHOT_PAGE);
         return;
     }
     if (!strcmp(line, "tls")) {

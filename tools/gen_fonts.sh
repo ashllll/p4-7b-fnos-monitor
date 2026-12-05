@@ -122,13 +122,15 @@ for size in 64 96; do
     -r 0x20-0x3A --lv-include lvgl.h -o "$OUT/ui_font_display_$size.c"
 done
 
-echo "== 数值（Inter SemiBold） =="
+echo "== 数值（Inter 等宽数字） =="
+# Inter encodes its tabular numeral alternates at U+E071–U+E07A.
+NUM_ASCII='0x20-0x2F,0xE071-0xE07A=>0x30,0x3A-0x7E'
 $LV --font Inter-SemiBold.ttf --size 44 --bpp 4 --format lvgl --no-compress --force-fast-kern-format \
-    -r 0x20-0x7E -r 0xB0 -r 0xB7 -r 0x2014 -r 0x2026 -r 0x2190-0x2193 -r 0x2264-0x2265 --lv-include lvgl.h -o "$OUT/ui_font_num_44.c"
+    -r "$NUM_ASCII" -r 0xB0 -r 0xB7 -r 0x2014 -r 0x2026 -r 0x2190-0x2193 -r 0x2264-0x2265 --lv-include lvgl.h -o "$OUT/ui_font_num_44.c"
 $LV --font Inter-SemiBold.ttf --size 32 --bpp 4 --format lvgl --no-compress --force-fast-kern-format \
-    -r 0x20-0x7E -r 0xB0 -r 0xB7 -r 0x2014 -r 0x2026 -r 0x2190-0x2193 -r 0x2264-0x2265 --lv-include lvgl.h -o "$OUT/ui_font_num_32.c"
+    -r "$NUM_ASCII" -r 0xB0 -r 0xB7 -r 0x2014 -r 0x2026 -r 0x2190-0x2193 -r 0x2264-0x2265 --lv-include lvgl.h -o "$OUT/ui_font_num_32.c"
 $LV --font Inter-Medium.ttf --size 20 --bpp 4 --format lvgl --no-compress --force-fast-kern-format \
-    -r 0x20-0x7E -r 0xB0 -r 0xB7 -r 0x2014 -r 0x2026 -r 0x2190-0x2193 -r 0x2264-0x2265 --lv-include lvgl.h -o "$OUT/ui_font_num_20.c"
+    -r "$NUM_ASCII" -r 0xB0 -r 0xB7 -r 0x2014 -r 0x2026 -r 0x2190-0x2193 -r 0x2264-0x2265 --lv-include lvgl.h -o "$OUT/ui_font_num_20.c"
 
 echo "== 文本（Inter Regular / Medium） =="
 $LV --font Inter-Medium.ttf --size 15 --bpp 4 --format lvgl --no-compress --force-fast-kern-format \

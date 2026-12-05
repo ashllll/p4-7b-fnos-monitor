@@ -1,12 +1,12 @@
 /* Numeric transitions inherit lv_label: native text/layout/audits stay authoritative. */
 #include "uk.h"
-#include "uk_spring.h"
 #include "src/widgets/label/lv_label_private.h"
 #include "src/core/lv_obj_class_private.h"
 #include "src/misc/lv_text_private.h"
 #include "src/misc/lv_area_private.h"
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <math.h>
 
 typedef struct glyph_layer {
@@ -14,22 +14,28 @@ typedef struct glyph_layer {
     uint32_t cp, delay;
     int key;
     bool presented;
-    float x, y, alpha, from_x, from_y, from_alpha, to_x, to_y, to_alpha;
-    float vx, vy, va, from_vx, from_vy, from_va;
+    float x, y, alpha, from_y, from_alpha, to_y, to_alpha;
+    float vy, va, from_vy, from_va;
 } glyph_layer_t;
+/* Negative precision denotes the compact scientific notation used by rate labels. */
+typedef struct { double value; int8_t precision; uint8_t suffix_at; } decimal_t;
+enum { COUNT_DURATION_MS=480 };
 typedef struct {
     lv_label_t label;
     glyph_layer_t *layers;
     const lv_font_t *font;
     uint32_t started, span, duration;
-    bool active, sync_next;
+    int32_t reserve_width;
+    decimal_t origin, endpoint, painted;
+    uint32_t count_ms;
+    bool active, sync_next, single_step;
 } number_label_t;
 static bool motion_enabled = true;
 static bool presentation_gate_enabled = true;
 static bool presentation_batch_open = true;
 static bool presentation_batch_started;
 static uint32_t presentation_batch_at;
-static uint32_t motion_period_ms = UK_NUMBER_MS;
+#define NUMBER_TRANSITION_MS LV_MIN(UK_NUMBER_MS,160U)
 static size_t layer_bytes;
 static uk_number_stats_t stats;
 #ifdef FNOS_UI_TESTING
@@ -61,8 +67,7 @@ static const lv_obj_class_t number_class = {
     .height_def=LV_SIZE_CONTENT, .name="uk_number_label"
 };
 
-/* Damped telemetry shares the meter response while keeping native text/layout.
-   Logical readings publish immediately on the selected presentation beat. */
+/* Logical readings publish immediately on the selected presentation beat. */
 static bool has_reading(const char *text)
 {
     bool digit=false;
@@ -97,6 +102,10 @@ static void clear_layers(lv_obj_t *obj)
         lv_free(n->layers); n->layers=next;
     }
     n->active=false;
+    if (n->reserve_width) {
+        n->reserve_width=0;
+        lv_obj_refresh_self_size(obj);
+    }
     lv_obj_invalidate(obj);
 }
 void uk_number_settle(lv_obj_t *obj)
@@ -110,9 +119,6 @@ void uk_number_motion_enable(bool enabled)
 }
 void uk_number_refresh_begin(void)
 {
-    /* Sampling and screen refresh stay fast. Numeric motion uses its own fixed
-       duration, while all labels share one beat so the whole screen can rest. */
-    motion_period_ms=UK_NUMBER_MS;
 #if UK_NUMBER_PRESENT_MS == 0
     presentation_batch_open=true;
 #else
@@ -142,37 +148,116 @@ lv_obj_t *uk_number_label_create(lv_obj_t *parent)
 }
 static void number_destroy(const lv_obj_class_t *cls, lv_obj_t *obj)
 {
-    (void)cls; clear_layers(obj);
+    (void)cls;
+    ((number_label_t *)obj)->reserve_width=0;
+    clear_layers(obj);
+}
+/* Ramp to cruising speed over the first eighth and brake over the last.
+   Integrating the two ramps leaves duration - ramp milliseconds at cruise
+   and ramp / 2 milliseconds of displacement from the inherited velocity. */
+typedef struct { float cruise_time, cruise_weight, initial_time, initial_weight; } roll_step_t;
+
+static roll_step_t roll_step(float elapsed, float duration)
+{
+    float ramp=duration/8.f;
+    if (elapsed<ramp) {
+        float fraction=elapsed/ramp;
+        float cruise_time=.5f*elapsed*fraction;
+        return (roll_step_t){cruise_time,fraction,elapsed-cruise_time,1.f-fraction};
+    }
+    float remaining=duration-elapsed;
+    if (remaining<ramp) {
+        float fraction=remaining/ramp;
+        return (roll_step_t){duration-ramp-.5f*remaining*fraction,fraction,.5f*ramp,0};
+    }
+    return (roll_step_t){elapsed-.5f*ramp,1,.5f*ramp,0};
+}
+
+static float roll_value(float start, float initial_speed, float target, float duration,
+                        roll_step_t step, float *speed)
+{
+    float cruise=(target-start-initial_speed*duration/16.f)/(duration*7.f/8.f);
+    *speed=initial_speed*step.initial_weight+cruise*step.cruise_weight;
+    return start+initial_speed*step.initial_time+cruise*step.cruise_time;
 }
 static bool sample_layers(number_label_t *n, uint32_t elapsed, bool *settled)
 {
     uint32_t sampled=UINT32_MAX;
-    uk_spring_response_t response={0};
+    roll_step_t step={0};
     bool changed=false, done=true;
     float radius=n->font ? (float)lv_font_get_line_height(n->font)*UK_NUMBER_BLUR_PCT/100 : 0.f;
     for (glyph_layer_t *g=n->layers;g;g=g->next) {
-        int32_t ox=(int32_t)lroundf(g->x), oy=(int32_t)lroundf(g->y);
+        int32_t oy=(int32_t)lroundf(g->y);
         int32_t oa=(int32_t)(LV_OPA_COVER*LV_CLAMP(0.f,g->alpha,1.f));
         int32_t ob=(int32_t)lroundf(radius*(1.f-LV_CLAMP(0.f,g->alpha,1.f)));
         uint32_t local=elapsed<=g->delay ? 0 : elapsed-g->delay;
         /* Paired glyphs at the same local time share one response. */
-        if (local!=sampled) { response=local>=n->duration ? (uk_spring_response_t){0} : uk_spring_response(local,n->duration); sampled=local; }
-        g->x=uk_spring_value(g->from_x,g->from_vx,g->to_x,response,&g->vx);
-        g->y=uk_spring_value(g->from_y,g->from_vy,g->to_y,response,&g->vy);
-        g->alpha=uk_spring_value(g->from_alpha,g->from_va,g->to_alpha,response,&g->va);
+        if (local>=n->duration) {
+            g->y=g->to_y; g->alpha=g->to_alpha;
+            g->vy=g->va=0;
+        } else {
+            if (local!=sampled) { step=roll_step(local,n->duration); sampled=local; }
+            g->y=roll_value(g->from_y,g->from_vy,g->to_y,n->duration,step,&g->vy);
+            g->alpha=roll_value(g->from_alpha,g->from_va,g->to_alpha,n->duration,step,&g->va);
+        }
         if (g->alpha<0 || g->alpha>1) { g->alpha=LV_CLAMP(0,g->alpha,1); g->va=0; }
-        int32_t nx=(int32_t)lroundf(g->x), ny=(int32_t)lroundf(g->y);
+        int32_t ny=(int32_t)lroundf(g->y);
         int32_t na=(int32_t)(LV_OPA_COVER*LV_CLAMP(0.f,g->alpha,1.f));
         int32_t nb=(int32_t)lroundf(radius*(1.f-LV_CLAMP(0.f,g->alpha,1.f)));
-        if (nx!=ox || ny!=oy || na!=oa || nb!=ob) changed=true;
-        int32_t tx=(int32_t)lroundf(g->to_x), ty=(int32_t)lroundf(g->to_y);
+        if (ny!=oy || na!=oa || nb!=ob) changed=true;
+        int32_t ty=(int32_t)lroundf(g->to_y);
         int32_t ta=(int32_t)(LV_OPA_COVER*LV_CLAMP(0.f,g->to_alpha,1.f));
-        if (elapsed<=g->delay || nx!=tx || ny!=ty || na!=ta ||
-            fabsf(g->vx)>.02f || fabsf(g->vy)>.02f || fabsf(g->va)>.001f) done=false;
+        if (elapsed<=g->delay || ny!=ty || na!=ta ||
+            fabsf(g->vy)>.02f || fabsf(g->va)>.001f) done=false;
     }
     if (settled) *settled=done;
     return changed;
 }
+static bool parse_decimal(const char *text, decimal_t *out)
+{
+    const char *p=text+(*text=='-');
+    if (*p<'0' || *p>'9' || (*p=='0' && p[1]>='0' && p[1]<='9')) return false;
+    while (*p>='0' && *p<='9') p++;
+    int precision=0;
+    if (*p=='.') {
+        const char *digits=++p;
+        while (*p>='0' && *p<='9') p++;
+        if (p==digits || p-digits>6) return false;
+        precision=(int)(p-digits);
+    }
+    if (*p=='e' || *p=='E') {
+        p++;
+        if (*p=='-' || *p=='+') p++;
+        if (*p<'0' || *p>'9') return false;
+        while (*p>='0' && *p<='9') p++;
+        precision=-1;
+    }
+    if (p-text>24 || strlen(p)>20 || strpbrk(p,"0123456789.:\n\r")) return false;
+    double v=strtod(text,NULL);
+    if (!isfinite(v) || fabs(v)>INT32_MAX) return false;
+    *out=(decimal_t){v,(int8_t)precision,(uint8_t)(p-text)};
+    return true;
+}
+
+static void format_reading(double value, int precision, const char *suffix, char text[48])
+{
+    if (precision<0) snprintf(text,48,"%.2g%s",value,suffix);
+    else snprintf(text,48,"%.*f%s",precision,value,suffix);
+}
+
+static int8_t segment_precision(const number_label_t *n,double value)
+{
+    int8_t lo=LV_MIN(n->origin.precision,n->endpoint.precision);
+    int8_t hi=LV_MAX(n->origin.precision,n->endpoint.precision);
+    if (lo==hi || lo<0) return lo;
+    /* Keep the finer endpoint's digit columns until a new integer place needs one. */
+    double fine=fabs(n->origin.precision==hi ? n->origin.value : n->endpoint.value);
+    double carry=10;
+    while (fine>=carry) carry*=10;
+    while (hi>lo && fabs(value)>=carry-.5*pow(10.0,-hi)) { hi--; carry*=10; }
+    return hi;
+}
+
 static void number_step(void *obj, int32_t elapsed)
 {
     if (!motion_enabled || !lv_obj_is_visible(obj)) {
@@ -180,6 +265,17 @@ static void number_step(void *obj, int32_t elapsed)
         return;
     }
     number_label_t *n=obj;
+    if (!n->layers) {
+        uint32_t age=lv_tick_elaps(n->started);
+        if (age>=n->span || (uint32_t)elapsed>=n->span) {
+            clear_layers(obj);
+            return;
+        }
+        if (n->count_ms == age) return;
+        n->count_ms = age;
+        lv_obj_invalidate(obj);
+        return;
+    }
     bool settled=false;
     bool changed=sample_layers(n,(uint32_t)elapsed,&settled);
     if ((uint32_t)elapsed>=n->span || settled) clear_layers(obj);
@@ -202,7 +298,7 @@ static glyph_layer_t *add_layer(number_label_t *n, int key, uint32_t cp, float x
     layer_bytes+=sizeof *g;
     stats.peak_bytes=LV_MAX(stats.peak_bytes,layer_bytes);
     *g=(glyph_layer_t){.next=n->layers,.key=key,.cp=cp,
-        .x=x,.y=y,.alpha=alpha,.to_x=x,.to_y=y,.to_alpha=alpha};
+        .x=x,.y=y,.alpha=alpha,.to_y=y,.to_alpha=alpha};
     n->layers=g;
     return g;
 }
@@ -219,18 +315,6 @@ static bool seed_layers(lv_obj_t *obj, const char *text)
     }
     return true;
 }
-void uk_number_set_reading(lv_obj_t *value, lv_obj_t *unit, const char *text,
-                           const char *unit_text, bool animate)
-{
-    if (!value || !unit) return;
-    if (!text) text = "";
-    if (!unit_text) unit_text = "";
-    bool same_unit = !strcmp(lv_label_get_text(unit), unit_text);
-    /* A changed unit publishes value and unit together, bypassing numeric motion. */
-    uk_number_set_text(value, text, animate && same_unit);
-    if (!same_unit) uk_number_set_text(unit, unit_text, false);
-}
-
 /* 换字后内容区还能有多宽。SIZE_CONTENT 的盒子若被 min_width 托住
    （KPI 的固定读数宽度），盒子不会随文字收窄，退场字形仍放得下。 */
 static int32_t content_width_after(lv_obj_t *obj, const lv_point_t *new_size)
@@ -242,7 +326,17 @@ static int32_t content_width_after(lv_obj_t *obj, const lv_point_t *new_size)
     if (min_width<0) min_width=0;
     return LV_MAX(min_width,new_size->x+chrome)-chrome;
 }
-void uk_number_set_text(lv_obj_t *obj, const char *text, bool animate)
+static void start_number_animation(lv_obj_t *obj, number_label_t *n)
+{
+    lv_anim_t a; lv_anim_init(&a); lv_anim_set_var(&a,obj);
+    lv_anim_set_values(&a,0,(int32_t)n->span); lv_anim_set_duration(&a,n->span);
+    lv_anim_set_exec_cb(&a,number_step); lv_anim_set_path_cb(&a,lv_anim_path_linear);
+    if (!number_anim_start(&a)) {
+        count_fallback(&stats.animation_fallbacks);
+        clear_layers(obj); /* Native label already has the latest reading. */
+    }
+}
+static void set_number_text(lv_obj_t *obj, const char *text, bool animate, double unit_ratio)
 {
     if (!obj) return;
     if (!text) text="";
@@ -250,10 +344,14 @@ void uk_number_set_text(lv_obj_t *obj, const char *text, bool animate)
     number_label_t *n=(number_label_t *)obj;
     const char *old=lv_label_get_text(obj);
     const lv_font_t *font=lv_obj_get_style_text_font(obj,0);
-    bool enabled=animate && motion_enabled && !UK_NUMBER_REDUCED && !uk_motion_reduced() && motion_period_ms>0 &&
+    bool enabled=animate && motion_enabled && !UK_NUMBER_REDUCED && !uk_motion_reduced() && NUMBER_TRANSITION_MS>0 &&
         lv_obj_is_visible(obj);
-    bool eligible=enabled && has_reading(old) && has_reading(text) &&
-        same_numeric_structure(old,text) &&
+    if (enabled && unit_ratio==1 && (!n->active || n->font==font) && !strcmp(old,text)) { n->sync_next=false; return; }
+    decimal_t from,to;
+    bool scalar=enabled && parse_decimal(old,&from) && parse_decimal(text,&to) &&
+        !strcmp(old+from.suffix_at,text+to.suffix_at);
+    bool eligible=enabled && (scalar || (unit_ratio==1 && has_reading(old) && has_reading(text) &&
+        same_numeric_structure(*old=='-' ? old+1 : old,*text=='-' ? text+1 : text))) &&
         (!n->active || n->font==font);
     if (!eligible) {
         n->sync_next=!enabled; /* A live first value consumes the prefill bypass. */
@@ -265,11 +363,56 @@ void uk_number_set_text(lv_obj_t *obj, const char *text, bool animate)
         if (strcmp(old,text)) lv_label_set_text(obj,text);
         return;
     }
-    if (!strcmp(old,text)) { n->sync_next=false; return; } /* Same target never restarts motion. */
-    if (!n->sync_next && !uk_number_presentation_open())
+    if (unit_ratio==1 && !n->sync_next && !uk_number_presentation_open())
         return; /* Keep this batch still; the next shared beat takes the latest target. */
     n->sync_next=false;
     n->font=font;
+    if (scalar) {
+        if (n->layers) clear_layers(obj);
+        bool auto_width=lv_obj_get_style_width(obj,0)==LV_SIZE_CONTENT && !obj->w_layout;
+        if (auto_width) {
+            lv_point_t size;
+            lv_text_get_size(&size,old,font,lv_obj_get_style_text_letter_space(obj,0),0,LV_COORD_MAX,LV_TEXT_FLAG_NONE);
+            n->reserve_width=LV_MAX(n->reserve_width,size.x);
+        }
+        n->origin=n->active ? n->painted : from;
+        if (unit_ratio!=1) {
+            n->origin.value*=unit_ratio;
+            n->origin.precision=to.precision;
+            char converted[48];
+            lv_point_t size;
+            int32_t spacing=lv_obj_get_style_text_letter_space(obj,0);
+            int32_t width=lv_obj_get_content_width(obj);
+            if (auto_width) {
+                lv_text_get_size(&size,text,font,spacing,0,LV_COORD_MAX,LV_TEXT_FLAG_NONE);
+                width=LV_MAX(width,size.x);
+            }
+            do {
+                format_reading(n->origin.value,n->origin.precision,text+to.suffix_at,converted);
+                lv_text_get_size(&size,converted,font,spacing,0,LV_COORD_MAX,LV_TEXT_FLAG_NONE);
+                if (size.x<=width) break;
+                if (n->origin.precision<=0) {
+                    count_fallback(&stats.mask_fallbacks);
+                    clear_layers(obj); lv_label_set_text(obj,text); return;
+                }
+                n->origin.precision--;
+            } while (true);
+        }
+        n->painted=n->origin;
+        n->endpoint=to;
+        n->count_ms=0;
+        n->span=LV_MIN(UK_NUMBER_MS,COUNT_DURATION_MS);
+        int digits=LV_MAX(n->origin.precision,to.precision);
+        n->single_step=digits>=0 && fabs(to.value-n->origin.value)*pow(10.0,digits)<1.5;
+        if (n->single_step)
+            n->span=LV_MIN(n->span,80U);
+        n->started=lv_tick_get();
+        n->active=true;
+        lv_label_set_text(obj,text);
+        start_number_animation(obj,n);
+        return;
+    }
+    if (n->active && !n->layers) clear_layers(obj);
     lv_obj_update_layout(obj);
     lv_point_t old_size,new_size;
     int32_t spacing=lv_obj_get_style_text_letter_space(obj,0);
@@ -309,9 +452,9 @@ void uk_number_set_text(lv_obj_t *obj, const char *text, bool animate)
        faded incoming glyph. No queue of logical values and no restart jump. */
     for (glyph_layer_t *g=n->layers;g;g=g->next) {
         g->presented=true;
-        g->from_x=g->x; g->from_y=g->y; g->from_alpha=g->alpha;
-        g->from_vx=g->vx; g->from_vy=g->vy; g->from_va=g->va;
-        g->to_x=g->x; g->to_y=distance; g->to_alpha=0; g->delay=0;
+        g->from_y=g->y; g->from_alpha=g->alpha;
+        g->from_vy=g->vy; g->from_va=g->va;
+        g->to_y=distance; g->to_alpha=0; g->delay=0;
     }
     uint32_t i=0, max_delay=0; int key=-char_count(text); float x=0;
 #if UK_NUMBER_STAGGER_MS > 0 && UK_NUMBER_MAX_STAGGER_MS > 0
@@ -323,18 +466,16 @@ void uk_number_set_text(lv_obj_t *obj, const char *text, bool animate)
         glyph_layer_t *found=NULL;
         for (glyph_layer_t *g=n->layers;g;g=g->next)
             if (g->key==key && g->cp==cp && (!found || g->alpha>found->alpha)) found=g;
-        bool changing=!found || found->alpha<.999f || fabsf(found->y)>.01f;
         uint32_t delay=0;
-        if (changing) {
 #if UK_NUMBER_STAGGER_MS > 0 && UK_NUMBER_MAX_STAGGER_MS > 0
+        if (!n->active && (!found || found->alpha<.999f || fabsf(found->y)>.01f))
             delay=++changed;
 #endif
-        }
         if (!found) found=add_layer(n,key,cp,x,-distance,0);
         if (!found) { clear_layers(obj); lv_label_set_text(obj,text); return; }
-        found->from_x=found->x; found->from_y=found->y; found->from_alpha=found->alpha;
-        found->from_vx=found->vx; found->from_vy=found->vy; found->from_va=found->va;
-        found->to_x=x; found->to_y=0; found->to_alpha=1; found->delay=delay;
+        found->from_y=found->y; found->from_alpha=found->alpha;
+        found->from_vy=found->vy; found->from_va=found->va;
+        found->x=x; found->to_y=0; found->to_alpha=1; found->delay=delay;
         /* Pair the outgoing digit with its incoming digit's delay. */
         for (glyph_layer_t *g=n->layers;g;g=g->next)
             if (g->key==key && g!=found) g->delay=delay;
@@ -347,7 +488,7 @@ void uk_number_set_text(lv_obj_t *obj, const char *text, bool animate)
         max_delay=LV_MAX(max_delay,g->delay);
     }
 #endif
-    n->duration=motion_period_ms;
+    n->duration=NUMBER_TRANSITION_MS;
     n->span=n->duration+max_delay; n->started=lv_tick_get(); n->active=true;
     lv_label_set_text(obj,text); /* Public text is always the actual latest reading. */
     /* Resolve layout only when the box can actually move: min_width keeps the mask
@@ -360,17 +501,77 @@ void uk_number_set_text(lv_obj_t *obj, const char *text, bool animate)
         lv_area_get_width(&new_content)-new_size.x : alignment==LV_TEXT_ALIGN_CENTER ?
         (lv_area_get_width(&new_content)-new_size.x)/2 : 0);
     for (glyph_layer_t *g=n->layers;g;g=g->next) if (g->presented) {
-        g->from_x+=old_origin-new_origin;
-        g->x=g->from_x;
+        /* A carry can reflow a proportional label. Keep both glyph tracks vertical. */
+        if (g->to_alpha==0) g->x+=old_origin-new_origin;
     }
-    lv_anim_t a; lv_anim_init(&a); lv_anim_set_var(&a,obj);
-    lv_anim_set_values(&a,0,(int32_t)n->span); lv_anim_set_duration(&a,n->span);
-    lv_anim_set_exec_cb(&a,number_step); lv_anim_set_path_cb(&a,lv_anim_path_linear);
-    if (!number_anim_start(&a)) {
-        count_fallback(&stats.animation_fallbacks);
-        clear_layers(obj); /* Native label already has the latest reading. */
+    start_number_animation(obj,n);
+}
+void uk_number_set_text(lv_obj_t *obj, const char *text, bool animate)
+{
+    set_number_text(obj,text,animate,1);
+}
+
+static unsigned rate_unit_kb(const char *unit)
+{
+    if (!strcmp(unit,"KB/s")) return 1;
+    if (!strcmp(unit,"MB/s")) return 1024;
+    if (!strcmp(unit,"GB/s")) return 1024*1024;
+    return 0;
+}
+
+void uk_number_set_reading(lv_obj_t *value, lv_obj_t *unit, const char *text,
+                           const char *unit_text, bool animate)
+{
+    if (!value || !unit) return;
+    if (!text) text = "";
+    if (!unit_text) unit_text = "";
+    const char *old_unit=lv_label_get_text(unit);
+    if (!strcmp(old_unit,unit_text)) {
+        set_number_text(value,text,animate,1);
+        return;
+    }
+    unsigned from=rate_unit_kb(old_unit), to=rate_unit_kb(unit_text);
+    bool convert=from && to;
+    set_number_text(value,text,animate && convert,convert ? (double)from/to : 1);
+    uk_number_set_text(unit,unit_text,false);
+}
+
+static int32_t digit_origin(const lv_draw_label_dsc_t *label, const lv_area_t *content, const char *text)
+{
+    lv_point_t size;
+    lv_text_get_size(&size, text, label->font, label->letter_space, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    int32_t space = lv_area_get_width(content) - size.x;
+    return content->x1 + (label->align == LV_TEXT_ALIGN_RIGHT ? space :
+                         label->align == LV_TEXT_ALIGN_CENTER ? space / 2 : 0);
+}
+
+/* Both strings keep their native positions. A glyph shared at the same position is painted once. */
+static void draw_digit_blend(lv_layer_t *layer, lv_draw_label_dsc_t d, const lv_area_t *content,
+                             const char *old, const char *next, unsigned mix)
+{
+    const char *text[] = {old, next};
+    uint32_t idx[] = {0, 0};
+    uint32_t cp[] = {lv_text_encoded_next(old, &idx[0]), lv_text_encoded_next(next, &idx[1])};
+    int32_t x[] = {digit_origin(&d, content, old), digit_origin(&d, content, next)};
+    lv_opa_t opacity = d.opa;
+    d.align = LV_TEXT_ALIGN_LEFT;
+    while (cp[0] || cp[1]) {
+        int32_t left = !cp[0] ? x[1] : !cp[1] ? x[0] : LV_MIN(x[0], x[1]);
+        bool shared = cp[0] == cp[1] && x[0] == x[1];
+        for (unsigned k = 0; k < 2; k++) {
+            if (!cp[k] || x[k] != left) continue;
+            if (!shared || !k) {
+                d.opa = shared ? opacity : opacity * (k ? mix : 255 - mix) / 255;
+                lv_point_t pos = {left, content->y1};
+                if (d.opa) lv_draw_character(layer, &d, &pos, cp[k]);
+            }
+            uint32_t next_cp = lv_text_encoded_next(text[k], &idx[k]);
+            x[k] += lv_font_get_glyph_width(d.font, cp[k], next_cp) + d.letter_space;
+            cp[k] = next_cp;
+        }
     }
 }
+
 static void number_draw(lv_event_t *e)
 {
     lv_obj_t *obj=lv_event_get_current_target(e);
@@ -382,6 +583,29 @@ static void number_draw(lv_event_t *e)
     layer->_clip_area=clip;
     lv_draw_label_dsc_t label; lv_draw_label_dsc_init(&label);
     lv_obj_init_draw_label_dsc(obj,0,&label);
+    if (!n->layers) {
+        const char *suffix = lv_label_get_text(obj) + n->endpoint.suffix_at;
+        if (n->single_step) {
+            /* No intermediate digit exists: only this last-place change needs a blend. */
+            char from[48];
+            format_reading(n->origin.value, n->origin.precision, suffix, from);
+            unsigned mix = n->count_ms * 255 / n->span;
+            draw_digit_blend(layer, label, &content, from, lv_label_get_text(obj), mix);
+            n->painted = mix >= 128 ? n->endpoint : n->origin;
+        } else {
+            char digits[48];
+            double v = n->origin.value + (n->endpoint.value - n->origin.value) * n->count_ms / n->span;
+            int precision = n->count_ms ? segment_precision(n, v) : n->origin.precision;
+            format_reading(v, precision, suffix, digits);
+            n->painted = (decimal_t){.value=strtod(digits, NULL), .precision=precision};
+            label.text_local = 1;
+            label.flag |= LV_TEXT_FLAG_EXPAND;
+            label.text = digits;
+            lv_draw_label(layer, &label, &content);
+        }
+        layer->_clip_area=saved;
+        return;
+    }
     lv_point_t size;
     lv_text_get_size(&size,lv_label_get_text(obj),label.font,label.letter_space,0,LV_COORD_MAX,LV_TEXT_FLAG_NONE);
     int32_t shift=label.align==LV_TEXT_ALIGN_RIGHT ? lv_area_get_width(&content)-size.x :
@@ -391,7 +615,9 @@ static void number_draw(lv_event_t *e)
         if (g->alpha<=0) continue;
         lv_draw_label_dsc_t d=label;
         d.align=LV_TEXT_ALIGN_LEFT;
-        d.opa=(lv_opa_t)(label.opa*LV_MIN(g->alpha,1.f));
+        /* At full travel the row clip reveals each glyph; keep its visible strokes bright. */
+        float opacity=g->alpha*(1.f+3.f*UK_NUMBER_TRAVEL_PCT/100.f);
+        d.opa=(lv_opa_t)(label.opa*LV_MIN(opacity,1.f));
         lv_point_t pos={content.x1+shift+(int32_t)lroundf(g->x),
                        content.y1+(int32_t)lroundf(g->y)};
         int32_t blur=(int32_t)lroundf(radius*(1-g->alpha));
@@ -421,7 +647,11 @@ static void number_event(const lv_obj_class_t *cls, lv_event_t *e)
         }
         clear_layers(obj);
     }
-    lv_obj_event_base(cls,e);
+    if (lv_obj_event_base(cls,e)!=LV_RESULT_OK) return;
+    if (lv_event_get_code(e)==LV_EVENT_GET_SELF_SIZE && n->reserve_width) {
+        lv_point_t *size=lv_event_get_param(e);
+        size->x=LV_MAX(size->x,n->reserve_width);
+    }
 }
 #ifdef FNOS_UI_TESTING
 #include <assert.h>
@@ -467,43 +697,43 @@ void uk_number_selfcheck(lv_obj_t *parent)
     uk_number_set_text(o,"66%",true);
     number_label_t *n=(number_label_t *)o;
     assert(n->active);
-    assert(n->duration==UK_NUMBER_MS);
-    if (UK_NUMBER_TRAVEL_PCT) {
-        bool incoming=false;
-        for (glyph_layer_t *g=n->layers;g;g=g->next)
-            if (g->cp=='6' && g->from_alpha==0) { assert(g->from_y>0); incoming=true; }
-        assert(incoming);
+    assert(!n->layers);
+    assert(n->span<=80);
+    number_step(o,(int32_t)n->span);
+    assert(!n->active);
+    uk_number_set_text(o,"30%",false);
+    uk_number_set_text(o,"50%",true);
+    lv_refr_now(lv_display_get_default());
+    uint32_t mid=n->span*2/5;
+    n->started=lv_tick_get()-mid;
+    number_step(o,(int32_t)mid);
+    lv_refr_now(lv_display_get_default());
+    double painted=n->painted.value;
+    if (n->span==COUNT_DURATION_MS) assert(painted==38);
+    uk_number_set_text(o,"9%",true);
+    assert(n->origin.value==painted && n->endpoint.value==9 && !n->layers);
+    number_step(o,(int32_t)n->span);
+    assert(!n->active);
+    uk_number_set_text(o,"9",false);
+    uk_number_set_text(o,"100",true);
+    assert(n->active && !n->layers);
+    uk_number_settle(o);
+    uk_number_set_text(o,"99",true);
+    assert(n->active && !n->layers && !strcmp(lv_label_get_text(o),"99"));
+    uk_number_set_text(o,"-1.5 C",false);
+    uk_number_set_text(o,"2.5 C",true);
+    {
+        lv_refr_now(lv_display_get_default());
+        n->started=lv_tick_get()-mid;
+        number_step(o,(int32_t)mid);
+        lv_refr_now(lv_display_get_default());
+        if (n->span==COUNT_DURATION_MS) assert(fabs(n->painted.value-.1)<1e-6);
     }
-    sample_layers(n,n->duration/3,NULL);
-    n->started=lv_tick_get()-n->duration/3;
-    glyph_layer_t *before=n->layers;
-    float y=before->y,alpha=before->alpha,vy=before->vy;
-    uk_number_set_text(o,"67%",true);
-    assert(fabsf(before->y-y)<.001f && fabsf(before->alpha-alpha)<.001f);
-    assert(fabsf(before->vy-vy)<.001f);
-    uint32_t began=n->started; uk_number_set_text(o,"67%",true); assert(n->started==began);
-    uk_number_set_text(o,"--",false); assert(!n->active && !n->layers);
-    lv_obj_set_width(o,LV_SIZE_CONTENT);
-    uk_number_set_text(o,"99",false); lv_obj_update_layout(o);
-    uk_number_set_text(o,"100",true); assert(n->active);
-    uk_number_settle(o); assert(!n->active && !strcmp(lv_label_get_text(o),"100"));
-    uk_number_set_text(o,"99",true); assert(!n->active && !strcmp(lv_label_get_text(o),"99"));
-    lv_obj_set_width(o,200);
-    uk_number_set_text(o,"100",false);
-    uk_number_set_text(o,"89",true);
-    bool tens=false, ones=false;
-    for (glyph_layer_t *g=n->layers;g;g=g->next) {
-        if (g->cp=='8') {
-            assert(g->from_y<=0 && g->delay==LV_MIN(UK_NUMBER_STAGGER_MS,UK_NUMBER_MAX_STAGGER_MS));
-            tens=true;
-        }
-        if (g->cp=='9') { assert(g->from_y<=0 && g->delay==0); ones=true; }
-    }
-    assert(tens && ones);
-    uk_number_set_text(o,"100",false);
-    uk_test_alloc_fail_after(0); uk_number_set_text(o,"101",true);
-    assert(uk_test_alloc_was_triggered() && !n->active && !strcmp(lv_label_get_text(o),"101"));
+    uk_number_set_text(o,"01:59",false); lv_obj_update_layout(o);
+    uk_test_alloc_fail_after(0); uk_number_set_text(o,"02:00",true);
+    assert(uk_test_alloc_was_triggered() && !n->active && !strcmp(lv_label_get_text(o),"02:00"));
     uk_test_alloc_fail_after(-1); uk_alloc_reset();
+    uk_number_set_text(o,"101",false);
     uk_number_set_text(o,"102",true); assert(n->active);
     uk_number_settle(o);
     size_t before_bytes=layer_bytes;
@@ -533,16 +763,23 @@ void uk_number_selfcheck(lv_obj_t *parent)
     uk_number_set_text(o,"88",false); lv_obj_update_layout(o);
     uk_number_stats_t before_stats; uk_number_stats(&before_stats);
     uk_number_set_text(o,"11",true);
-    assert(!n->active && !strcmp(lv_label_get_text(o),"11"));
-    assert(stats.mask_fallbacks>before_stats.mask_fallbacks);
+    assert(n->active && !n->layers && !strcmp(lv_label_get_text(o),"11"));
+    assert(stats.mask_fallbacks==before_stats.mask_fallbacks);
+    uk_number_settle(o);
     lv_obj_set_style_text_font(o,UK_FONT_NUM_32,0);
     /* Fill the configured layer budget, then prove clean fallback and recovery. */
     while (add_layer(n,0,'1',0,0,1)) {}
     assert(stats.budget_fallbacks>before_stats.budget_fallbacks);
     assert(layer_bytes<=UK_NUMBER_BUDGET_BYTES);
     uk_number_settle(o); assert(layer_bytes==before_stats.bytes);
-    uk_number_set_text(o,"3 GB",false); uk_number_set_text(o,"4 GB",true);
+    uk_number_set_text(o,"01:59",false); lv_obj_set_width(o,200); lv_obj_update_layout(o);
+    uk_number_set_text(o,"02:00",true);
     assert(n->active);
+    glyph_layer_t *digit=n->layers;
+    assert(digit);
+    float fixed_x=digit->x;
+    sample_layers(n,n->duration/2,NULL);
+    assert(digit->x==fixed_x);
     size_t used=layer_bytes;
     lv_obj_delete(o); assert(layer_bytes<used); /* Destructor must remove in-flight callbacks and layers. */
     uk_test_alloc_fail_after(0);
@@ -562,7 +799,8 @@ void uk_number_selfcheck(lv_obj_t *parent)
     uk_kpi_set(k,"9.9","MB/s","",-1,true);
     assert(((number_label_t *)k->val)->active && stats.mask_fallbacks==mask_before);
     uk_number_settle(k->val);
-    uk_kpi_set(k,"1.0","GB/s","",-1,true); assert(!((number_label_t *)k->val)->active);
+    uk_kpi_set(k,"1.0","GB/s","",-1,true);
+    assert(((number_label_t *)k->val)->active && !strcmp(lv_label_get_text(k->unit),"GB/s"));
     /* 行内读数（存储页的卷/阵列/磁盘形态）：第二行是每秒都在变的**数据**，
        它既不能挡住 val 的过渡，自己也要能滑（见 uk_row_set 的 same_reading）。 */
     uk_row_t *r=uk_row_create(parent,false,true);
@@ -740,11 +978,19 @@ void uk_number_selfcheck(lv_obj_t *parent)
         assert(unit);
         uk_number_set_reading(q,unit,"950.0","KB/s",false);
         presentation_batch_open=false;
-        uk_number_set_reading(q,unit,"1.1","MB/s",true);
-        assert(!strcmp(lv_label_get_text(q),"1.1") && !strcmp(lv_label_get_text(unit),"MB/s") && !qn->active);
-        presentation_batch_open=true;
-        uk_number_set_reading(q,unit,"1.1","MB/s",true);
-        assert(!strcmp(lv_label_get_text(q),"1.1") && !strcmp(lv_label_get_text(unit),"MB/s") && !qn->active);
+        uk_number_set_reading(q,unit,"1.10","MB/s",true);
+        assert(!strcmp(lv_label_get_text(q),"1.10") && !strcmp(lv_label_get_text(unit),"MB/s"));
+        assert(qn->active && fabs(qn->origin.value-950.0/1024)<1e-6);
+        lv_refr_now(NULL);
+        uint32_t part=qn->span/2;
+        qn->started=lv_tick_get()-part; number_step(q,(int32_t)part); lv_refr_now(NULL);
+        double mb=qn->painted.value;
+        assert(!part || (mb>.93 && mb<1.1));
+        uk_number_set_reading(q,unit,"850.0","KB/s",true);
+        assert(qn->active && fabs(qn->origin.value-mb*1024)<1e-6);
+        assert(!strcmp(lv_label_get_text(unit),"KB/s"));
+        uk_number_set_reading(q,unit,"20","%",true);
+        assert(!qn->active && !strcmp(lv_label_get_text(q),"20"));
         presentation_batch_open=false;
         uk_meter_set(bar,0,false); uk_meter_set(arc,0,false);
         assert(lv_bar_get_value(bar)==0 && lv_arc_get_value(arc)==0);

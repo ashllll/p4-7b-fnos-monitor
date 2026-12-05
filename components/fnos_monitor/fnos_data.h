@@ -28,7 +28,10 @@ extern "C" {
 #ifndef CONFIG_FNOS_CHART_WINDOW
 #define CONFIG_FNOS_CHART_WINDOW 180
 #endif
-#define FNOS_HIST_MAX 600                      // 环形缓冲容量（秒），>= 曲线窗口
+#define FNOS_HIST_MAX 600                      // 环形缓冲容量（样本数），>= 曲线窗口
+
+enum { FNOS_READOUT_WINDOW_MS = 5000 };
+typedef struct { float cpu, rx, tx; uint32_t interval_ms; } fnos_readings_t;
 
 typedef struct { const char *ifname; float rx_kbs, tx_kbs, rx_total_gb, tx_total_gb;
                  const char *state; int speed_mbps; bool physical; } fnos_netif_t;
@@ -41,7 +44,7 @@ typedef struct { const char *mnt, *fs; float total_gb, used_gb, free_gb, pct; } 
    于是降级阵列的进度百分比从来没显示过（审计 §8.2）。 */
 typedef struct { const char *dev, *lvl, *state, *health, *what; bool ok;
                  int have, want; float sync_pct; } fnos_raid_t;
-typedef struct { const char *dev; float rd_kbs, wr_kbs;
+typedef struct { const char *dev; float rd_kbs, wr_kbs; /* Negative means unavailable, not idle. */
                  bool has_read_ms, has_write_ms; float read_ms, write_ms;
                  const char *smart; int64_t smart_ts; } fnos_disk_t;
 /* 温度：一条 = 一个**传感器通道**（不是一个设备）。
@@ -86,7 +89,9 @@ typedef struct {
 
     int source_dropped;                   // older/configured collectors may still limit lists
     int64_t source_ts;
+    int64_t source_ts_ms;                 // collector sample time in milliseconds, zero on legacy payloads
     int64_t source_seq;                   // collector generation; 0 for legacy sources
+    fnos_readings_t readout; // Board-side rolling means and source cadence.
     int source_age_ms;                    // age since ts_ms at HTTP assembly, rounded to 100 ms
     bool source_age_valid;
     void *storage;                        // private immutable inventory owner

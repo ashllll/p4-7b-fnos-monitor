@@ -276,7 +276,7 @@ static atomic_int    s_overlay_req = -1;      /* 串口 'shot pair|detail'：先
    用 LVGL 的分配器而不是 heap_caps —— 主机预览也编这份文件，少一个替身。 */
 #define FNOS_SHOT_W 512
 #define FNOS_SHOT_H 300
-static atomic_bool    s_shot_req;      /* 只置标志，落地在 ui_tick */
+static atomic_int     s_shot_req;      /* 只置标志，落地在 ui_tick */
 static atomic_bool    s_shot_done;
 static atomic_bool    s_shot_ok;
 static uint8_t       *s_shot_px;
@@ -478,26 +478,33 @@ static const char *fmt_cap(char *b, size_t n, double gb)
 static const char *fmt_rate(char *b, size_t n, float kbs)
 {
     /* 先进位再选单位：1023.7 KB/s 显示 1.0 MB/s，而不是 "1024 KB/s"。 */
-    if (kbs >= 1048575.5f)   snprintf(b, n, "%.1f GB/s", kbs / 1048576.0f);
+    if (!isfinite(kbs) || kbs < 0) snprintf(b, n, "--");
+    else if (kbs >= 1048064.0f) snprintf(b, n, "%.1f GB/s", kbs / 1048576.0f);
     else if (kbs >= 1023.5f) snprintf(b, n, "%.1f MB/s", kbs / 1024.0f);
     else if (kbs >= 10.0f)   snprintf(b, n, "%.0f KB/s", kbs);
     else                     snprintf(b, n, "%.1f KB/s", kbs);
     return b;
 }
 
-/* Use the raw window's scale for primary live readings. A brief drop must not
-   rewrite 0.95 MB/s as 973 KB/s, then flip it back on the next sample. */
-static const char *fmt_rate_window(char *b, size_t n, float kbs, double window_peak)
+/* Keep a direction's unit across small excursions below its promotion threshold. */
+static unsigned rate_scale(float kbs, unsigned previous)
 {
-    double peak = fmax(window_peak, kbs);
-    double divisor = peak >= 1048576.0 ? 1048576.0 : peak >= 1024.0 ? 1024.0 : 1.0;
-    const char *unit = divisor == 1048576.0 ? "GB/s" : divisor == 1024.0 ? "MB/s" : "KB/s";
-    /* Retain two significant decimal places below one; avoid rounding a small
-       nonzero reading to a false zero when a large historical spike sets scale. */
-    double value = kbs / divisor;
-    int precision = value > 0 && value < 1 ? (int)ceil(-log10(value)) + 1 : 1;
-    if (precision > 3) snprintf(b, n, "%.2g %s", value, unit);
-    else snprintf(b, n, "%.*f %s", precision, value, unit);
+    if (kbs>=1023.5f*1024.0f || (previous==2 && kbs>=0.9f*1048576)) return 2;
+    if (kbs>=1023.5f || (previous>=1 && kbs>=0.9f*1024)) return 1;
+    return 0;
+}
+
+static const char *fmt_readout_rate(char *b, size_t n, float kbs, unsigned scale)
+{
+    static const char *const units[]={"KB/s","MB/s","GB/s"};
+    if (!isfinite(kbs) || kbs < 0) { snprintf(b, n, "--"); return b; }
+    double value=kbs/(scale==2 ? 1048576.0 : scale==1 ? 1024.0 : 1.0);
+    /* ADR-0017: KB/s fills at ones digit; MB/s and GB/s keep ADR-0015 decimals. */
+    int precision=scale ? (value<10 ? 2 : 1) : (value>=10 ? 0 : 1);
+    if (value>=999.95) precision=0; /* Four integer digits fill the overview rate field. */
+    if (value>0 && value<1) precision=(int)ceil(-log10(value))+1;
+    if (precision>3) snprintf(b,n,"%.2g %s",value,units[scale]);
+    else snprintf(b,n,"%.*f %s",precision,value,units[scale]);
     return b;
 }
 
@@ -1546,7 +1553,7 @@ static void ring_reading_fit(overview_resource_t *r, int32_t ring, int32_t strok
     if (r->num_mask && r->fitted_inner == inner) return;
     lv_point_t big;
     char maximum[16];
-    snprintf(maximum, sizeof maximum, "%ld", (long)(lv_arc_get_max_value(r->gauge) / UK_METER_SCALE));
+    snprintf(maximum, sizeof maximum, "%ld.0", (long)(lv_arc_get_max_value(r->gauge) / UK_METER_SCALE));
     lv_text_get_size(&big, maximum, UK_FONT_NUM_44, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
     const bool wide = big.x <= inner;
     const lv_font_t *font = wide ? UK_FONT_NUM_44 : UK_FONT_NUM_32;
@@ -1586,7 +1593,7 @@ static lv_obj_t *overview_resource_create(lv_obj_t *parent, lv_obj_t *history_pa
     lv_obj_t *metric = uk_row_box(body, 0);
     r->metric = metric;
     lv_point_t value_size;
-    lv_text_get_size(&value_size,"100",number,0,0,LV_COORD_MAX,LV_TEXT_FLAG_NONE);
+    lv_text_get_size(&value_size,"100.0",number,0,0,LV_COORD_MAX,LV_TEXT_FLAG_NONE);
     /* Size the ring around its widest reading, including both strokes and
        inner breathing room; font height alone makes three digits hit the arc. */
     const int32_t inner = value_size.x;
@@ -5079,6 +5086,232 @@ static bool overview_live(const fnos_status_t *st, const char *module)
     return st->online && (!state || !strcmp(state, "ok"));
 }
 
+enum { READOUT_FRAME_MS = 32 };
+typedef struct {
+    int64_t last_ms, seq;
+    uint32_t started, span;
+    float value, origin, target;
+    bool reduced, moving;
+} readout_motion_t;
+
+static readout_motion_t s_cpu_readout, s_rx_readout, s_tx_readout;
+typedef struct { readout_motion_t read, write; } disk_rate_pair_t;
+static disk_rate_pair_t *s_disk_motion;
+static int s_disk_motion_count;
+static unsigned s_rx_scale, s_tx_scale, s_sum_scale;
+static int32_t s_net_peak[2]; /* Raw history, refreshed with the network chart. */
+
+static void readout_advance(readout_motion_t *w, uint32_t now)
+{
+    if (!w->last_ms) return;
+    uint32_t elapsed = now - w->started;
+    w->moving = !w->reduced && elapsed < w->span && w->origin != w->target;
+    if (!w->moving) {
+        w->value = w->origin = w->target;
+        return;
+    }
+    w->value = (float)(w->origin + ((double)w->target - w->origin) * elapsed / w->span);
+}
+
+/* True when no part of the preceding display trajectory may be reused. */
+static bool readout_sample(readout_motion_t *w, float raw, float mean, bool live, unsigned cadence_ms,
+                           uint32_t now, int64_t ms, int64_t seq)
+{
+    if (!live || ms <= 0 || !isfinite(mean)) {
+        w->last_ms = 0;
+        w->value = raw;
+        w->moving = false;
+        return true;
+    }
+    w->reduced = UK_NUMBER_REDUCED || !UK_NUMBER_MS || uk_motion_reduced();
+    const int64_t dt = ms - w->last_ms;
+    bool reset = !w->last_ms || dt < 0 || seq < w->seq || !cadence_ms;
+    if (reset) {
+        w->target = mean;
+        w->span = 0;
+    } else if (dt > 0 && (!seq || seq != w->seq)) {
+        if (mean != w->target) {
+            readout_advance(w, now);
+            unsigned poll = fnos_ui_refresh_period_ms();
+            unsigned cadence = LV_MIN(cadence_ms, FNOS_READOUT_WINDOW_MS);
+            uint32_t span = LV_MIN(FNOS_READOUT_WINDOW_MS, cadence + poll);
+            double step = (double)mean - w->target, remaining = (double)mean - w->value;
+            if (step * remaining > 0) {
+                /* A missed frame can finish the old segment; keep the measured source slope. */
+                double travel = remaining / step * (double)dt;
+                span = (uint32_t)LV_CLAMP((double)READOUT_FRAME_MS, travel,
+                                          (double)FNOS_READOUT_WINDOW_MS);
+            }
+            w->origin = w->value;
+            w->target = mean;
+            w->started = now;
+            w->span = span;
+        }
+    } else {
+        readout_advance(w, now);
+        return false;
+    }
+    w->last_ms = ms;
+    w->seq = seq;
+    readout_advance(w, now);
+    return reset;
+}
+
+static void disk_motion_sync(int count)
+{
+    if (count > s_disk_motion_count) {
+        disk_rate_pair_t *grown = uk_realloc(s_disk_motion, (size_t)count * sizeof *grown);
+        if (grown) {
+            s_disk_motion = grown;
+            memset(grown + s_disk_motion_count, 0, (size_t)(count - s_disk_motion_count) * sizeof *grown);
+        } else count = 0; /* uk_realloc raises the UI memory warning; show raw rates until retry. */
+    }
+    if (!count) { lv_free(s_disk_motion); s_disk_motion = NULL; }
+    s_disk_motion_count = count;
+}
+
+static void disk_rates_text(char *buf, size_t n, float rd, float wr)
+{
+    char read[32], write[32];
+    snprintf(buf, n, "↓ %s  ↑ %s", fmt_rate(read, sizeof read, rd), fmt_rate(write, sizeof write, wr));
+}
+
+static bool disk_rates_moving(void)
+{
+    if (s_page != 1 || !s_disk_motion) return false;
+    for (int i = 0; i < s_disk_motion_count; i++)
+        if (s_disk_motion[i].read.moving || s_disk_motion[i].write.moving) return true;
+    return false;
+}
+
+static void disk_rates_frame(uint32_t now)
+{
+    if (s_page != 1 || !s_ui.disk_row || !s_disk_motion) return;
+    for (int i = 0; i < s_disk_motion_count; i++) {
+        uk_row_t *row = s_ui.disk_row[i];
+        disk_rate_pair_t *motion = &s_disk_motion[i];
+        if (!row || (!motion->read.moving && !motion->write.moving)) continue;
+        char value[80];
+        readout_advance(&motion->read, now);
+        readout_advance(&motion->write, now);
+        disk_rates_text(value, sizeof value, motion->read.value, motion->write.value);
+        uk_number_set_text(row->val, value, false);
+    }
+}
+
+typedef struct { double value; uint32_t tick; bool capped; double band; } slew_display_t;
+static slew_display_t s_cpu_display;
+static slew_display_t s_rx_display = { .capped = true, .band = 10 };
+static slew_display_t s_tx_display = { .capped = true, .band = 10 };
+
+/* Limit only the shown value; the five-second window and its trajectory stay intact. */
+static void slew_display(slew_display_t *display, readout_motion_t *input, uint32_t now, bool reset)
+{
+    double goal = input->value;
+    if (reset || input->reduced || !input->last_ms || !isfinite(display->value)) {
+        display->value = goal;
+        if (display->capped) display->band = 10;
+    } else {
+        double rate = 0.6; /* CPU percentage points per second */
+        if (display->capped) {
+            double magnitude = fmax(goal, display->value); /* KB/s before unit formatting */
+            while (magnitude >= 10 * display->band) display->band *= 10;
+            while (display->band > 10 && magnitude < 0.9 * display->band) display->band /= 10;
+            rate = 0.12 * display->band;
+        }
+        double step = rate * (uint32_t)(now - display->tick) / 1000.0;
+        display->value = fmax(display->value - step, fmin(display->value + step, goal));
+        input->moving |= display->value != goal;
+    }
+    display->tick = now;
+}
+
+static void readout_units(void)
+{
+    s_rx_scale=rate_scale(s_rx_display.value,s_rx_scale);
+    s_tx_scale=rate_scale(s_tx_display.value,s_tx_scale);
+    s_sum_scale=rate_scale(s_rx_display.value+s_tx_display.value,s_sum_scale);
+}
+
+static void read_ui_snapshot(void)
+{
+    fnos_data_get(&s_st);
+    uint32_t now = lv_tick_get();
+    bool cpu_live = s_st.ever_ok && overview_live(&s_st, "cpu");
+    bool net_live = s_st.ever_ok && overview_live(&s_st, "net");
+    const int64_t sample_ms = s_st.source_ts_ms > 0 ? s_st.source_ts_ms : s_st.recv_ms;
+    const int64_t sample_seq = s_st.source_seq;
+    bool reset_cpu = readout_sample(&s_cpu_readout, s_st.cpu.pct, s_st.readout.cpu, cpu_live, s_st.readout.interval_ms, now, sample_ms, sample_seq);
+    bool reset_rx = readout_sample(&s_rx_readout, s_st.net.rx_kbs, s_st.readout.rx, net_live, s_st.readout.interval_ms, now, sample_ms, sample_seq);
+    bool reset_tx = readout_sample(&s_tx_readout, s_st.net.tx_kbs, s_st.readout.tx, net_live, s_st.readout.interval_ms, now, sample_ms, sample_seq);
+    slew_display(&s_cpu_display, &s_cpu_readout, now, reset_cpu);
+    slew_display(&s_rx_display, &s_rx_readout, now, reset_rx);
+    slew_display(&s_tx_display, &s_tx_readout, now, reset_tx);
+    readout_units();
+}
+
+static void present_cpu(bool readable)
+{
+    overview_resource_t *r = &s_ui.overview_resource[0];
+    float pct = s_cpu_display.value;
+    char value[24];
+    snprintf(value, sizeof value, "%.1f", pct);
+    uk_number_set_reading(r->value, r->unit, readable ? value : "--", readable ? "%" : "", false);
+    uk_meter_set(r->gauge, readable ? lroundf(fminf(100, fmaxf(0, pct)) * UK_METER_SCALE) : 0, false);
+}
+
+static void present_rates(int page, bool readable)
+{
+    const float rates[] = {s_tx_display.value, s_rx_display.value, s_tx_display.value + s_rx_display.value};
+    const unsigned scales[] = {s_tx_scale, s_rx_scale, s_sum_scale};
+    for (unsigned i = 0; i < (page == 0 ? 2U : 3U); i++) {
+        char buf[32];
+        fmt_readout_rate(buf, sizeof buf, rates[i], scales[i]);
+        lv_obj_t *value, *unit;
+        if (page == 0) {
+            value = s_ui.overview_rate[1-i]; unit = s_ui.overview_unit[1-i];
+        } else {
+            if (i < 2) {
+                char peak[32];
+                set_txt(i ? s_ui.tr_rx_lbl : s_ui.tr_tx_lbl, "%s · 峰 %s", readable ? buf : "--",
+                        fmt_rate(peak, sizeof peak, s_net_peak[i]));
+            }
+            uk_kpi_t *k = s_ui.kpi2[i];
+            if (!k) continue;
+            value = k->val; unit = k->unit;
+        }
+        const char *v, *u;
+        rate_split(buf, &v, &u);
+        uk_number_set_reading(value, unit, readable ? v : "--", readable ? u : "", false);
+    }
+}
+
+static bool readout_moving(void)
+{
+    return ((s_page == 0 && s_cpu_readout.moving) ||
+            ((s_page == 0 || s_page == 2) && (s_rx_readout.moving || s_tx_readout.moving)) ||
+            disk_rates_moving()) &&
+           !motion_busy() && !s_diagnostics && !s_wifi_open && !s_pair_open;
+}
+
+static void readout_frame(uint32_t now)
+{
+    if (s_page == 0 && s_cpu_readout.moving) {
+        readout_advance(&s_cpu_readout, now);
+        slew_display(&s_cpu_display, &s_cpu_readout, now, false);
+        present_cpu(true);
+    }
+    if ((s_page == 0 || s_page == 2) && (s_rx_readout.moving || s_tx_readout.moving)) {
+        readout_advance(&s_rx_readout, now);
+        slew_display(&s_rx_display, &s_rx_readout, now, false);
+        readout_advance(&s_tx_readout, now);
+        slew_display(&s_tx_display, &s_tx_readout, now, false);
+        readout_units();
+        present_rates(s_page, true);
+    }
+    disk_rates_frame(now);
+}
+
 typedef struct {
     const fnos_temp_t *sensor; /* Borrowed from this refresh's snapshot. */
     float c;
@@ -5217,8 +5450,12 @@ static void overview_refresh(const fnos_status_t *st)
         bool readable = overview_readable(st, modules[i]);
         bool live = readable && overview_live(st, modules[i]);
         float pct = i == 0 ? st->cpu.pct : st->mem.pct;
-        (live ? set_num : set_txt)(r->value, readable ? "%.0f" : "--", pct);
-        set_txt(r->unit, "%s", readable ? "%" : "");
+        if (i == 0) present_cpu(readable);
+        else {
+            if (readable) snprintf(b,sizeof b,"%.1f",pct);
+            uk_number_set_reading(r->value,r->unit,readable ? b : "--",readable ? "%" : "",live);
+            uk_meter_set(r->gauge, readable ? (int32_t)lroundf(fminf(100, fmaxf(0, pct)) * UK_METER_SCALE) : 0, live);
+        }
         if (!readable) (live ? set_num : set_txt)(r->meta, "%s", st->ever_ok && state ? mod_status_cn(state) : "等待数据");
         else if (i == 0) (live ? set_num : set_txt)(r->meta, "%d 核 · 负载 %.2f · 队列 %d", st->cpu.cores, st->cpu.load1, st->cpu.runq);
         else (live ? set_num : set_txt)(r->meta, "可用 %.1f / %.1f GB · 交换 %.1f GB", st->mem.avail_mb / 1024.f, st->mem.total_mb / 1024.f, st->mem.swap_used_mb / 1024.f);
@@ -5228,7 +5465,6 @@ static void overview_refresh(const fnos_status_t *st)
             set_txt(uk_card_note(r->chart_card), "峰 %d%%", (int)chart_peak(r->chart, 0));
         else if (live) set_txt(uk_card_note(r->chart_card), "%s", "");   /* 占位块在正文里说明状态；● 不在生成字库里，会成豆腐块 */
         else set_txt(uk_card_note(r->chart_card), "%s", readable ? "旧历史" : "不可用");
-        uk_meter_set(r->gauge, readable ? (int32_t)lroundf(fminf(100, fmaxf(0, pct)) * UK_METER_SCALE) : 0, live);
         const uint32_t usage_color = live ? uk_pct_color(pct) : UK_OFF;
         overview_style_color(r->gauge, LV_STYLE_ARC_COLOR, uk_c(usage_color), LV_PART_INDICATOR);
         overview_style_color(r->gauge, LV_STYLE_BG_COLOR, uk_c(live ? UK_T1 : UK_OFF), LV_PART_KNOB);
@@ -5270,14 +5506,8 @@ static void overview_refresh(const fnos_status_t *st)
 
     bool net_readable = overview_readable(st, "net");
     bool net_live = net_readable && overview_live(st, "net");
-    double rate_peak = fmax(chart_peak(s_ui.tr_net, 0), chart_peak(s_ui.tr_net, 1));
-    rate_peak = fmax(rate_peak, fmax(st->net.rx_kbs, st->net.tx_kbs));
+    present_rates(0, net_readable);
     for (int i = 0; i < 2; i++) {
-        const char *v, *unit;
-        snprintf(b, sizeof b, "%s", fmt_rate_window(c1, sizeof c1, i == 0 ? st->net.rx_kbs : st->net.tx_kbs, rate_peak));
-        rate_split(b, &v, &unit);
-        uk_number_set_reading(s_ui.overview_rate[i], s_ui.overview_unit[i],
-                              net_readable ? v : "--", net_readable ? unit : "", net_live);
         overview_style_color(s_ui.overview_rate[i], LV_STYLE_TEXT_COLOR, uk_c(net_live ? UK_T1 : UK_T3), 0);
     }
     if (!net_readable) {
@@ -5887,6 +6117,11 @@ static void refresh_body(int page, const fnos_status_t *st, const health_summary
     int ndisk = overview_readable(st, "disks") ? st->ndisks : 0;
     const bool disks_live = overview_live(st, "disks");
     ndisk = rows_sync(&s_ui.disk_row, &s_ui.disk_made, ndisk, s_ui.disk_pool, true, false);
+    disk_motion_sync(ndisk);
+    const uint32_t disk_now = lv_tick_get();
+    const unsigned disk_cadence = st->readout.interval_ms;
+    const int64_t disk_ms = st->source_ts_ms > 0 ? st->source_ts_ms : st->recv_ms;
+    const int64_t disk_seq = st->source_seq;
     for (int i = 0; i < ndisk; i++) {
         uk_row_t *row = s_ui.disk_row[i];
         if (!row) continue;
@@ -5918,16 +6153,25 @@ static void refresh_body(int page, const fnos_status_t *st, const health_summary
             lv_obj_set_style_text_font(row->val, UK_FONT_CJK_16, 0);
         /* 行里只放速率：卡头的 "· 旧值" 与圆点已经说明新鲜度，再带 5 个字前缀会把
            设备名挤出第一行（nvme0n1 只剩 "nv"）。 */
-        if (!strcmp(d->smart,"failed")) set_txt(row->val, "SMART 异常");
-        else set_txt(row->val, "↓ %s  ↑ %s",
-                fmt_rate(c1,sizeof c1,d->rd_kbs), fmt_rate(c2,sizeof c2,d->wr_kbs));
+        const bool failed = !strcmp(d->smart, "failed");
+        float rd = d->rd_kbs, wr = d->wr_kbs;
+        if (i < s_disk_motion_count) {
+            disk_rate_pair_t *m = &s_disk_motion[i];
+            if (!d->dev || !d->dev[0] || strcmp(lv_label_get_text(row->name1), d->dev))
+                m->read.last_ms = m->write.last_ms = 0;
+            readout_sample(&m->read, rd, rd, disks_live && !failed && rd >= 0, disk_cadence, disk_now, disk_ms, disk_seq);
+            readout_sample(&m->write, wr, wr, disks_live && !failed && wr >= 0, disk_cadence, disk_now, disk_ms, disk_seq);
+            rd = m->read.value; wr = m->write.value;
+        }
+        char value[80];
+        disk_rates_text(value, sizeof value, rd, wr);
+        uk_row_set(row, d->dev, lv_label_get_text(row->name2), failed ? "SMART 异常" : value,
+                   NULL, -1, smart_led, false);
         if (!local_color_is(row->val, LV_STYLE_TEXT_COLOR,
                             uk_c(!overview_live(st,"disks") ? UK_T3 :
                                  !strcmp(d->smart,"failed") ? UK_DANGER : UK_T1)))
             lv_obj_set_style_text_color(row->val, uk_c(!overview_live(st,"disks") ? UK_T3 :
                     !strcmp(d->smart,"failed") ? UK_DANGER : UK_T1), 0);
-        uk_row_set(row, d->dev, lv_label_get_text(row->name2), lv_label_get_text(row->val),
-                   NULL, -1, smart_led, true);
         show(row->name2, false); /* Full diagnostics remain available to details. */
     }
     p1_disk = (uint32_t)esp_timer_get_time() - p1_t0;
@@ -5942,27 +6186,13 @@ static void refresh_body(int page, const fnos_status_t *st, const health_summary
     {
         char nb[32], sb[64];
         const char *v, *u;
-        double rate_peak = fmax(chart_peak(s_ui.tr_net, 0), chart_peak(s_ui.tr_net, 1));
-        rate_peak = fmax(rate_peak, fmax(st->net.rx_kbs, st->net.tx_kbs));
-
-        snprintf(nb, sizeof nb, "%s", fmt_rate_window(b, sizeof b, st->net.tx_kbs, rate_peak));
-        rate_split(nb, &v, &u);
-        snprintf(sb, sizeof sb, "累计 %s", fmt_cap(c1, sizeof c1, st->net.tx_total_gb));
-        uk_kpi_set(s_ui.kpi2[0], net_readable ? v : "--", net_readable ? u : "", sb, -1, net_live);
-
-        snprintf(nb, sizeof nb, "%s", fmt_rate_window(b, sizeof b, st->net.rx_kbs, rate_peak));
-        rate_split(nb, &v, &u);
-        snprintf(sb, sizeof sb, "累计 %s", fmt_cap(c1, sizeof c1, st->net.rx_total_gb));
-        uk_kpi_set(s_ui.kpi2[1], net_readable ? v : "--", net_readable ? u : "", sb, -1, net_live);
-
-        snprintf(nb, sizeof nb, "%s", fmt_rate_window(b, sizeof b, st->net.rx_kbs + st->net.tx_kbs, rate_peak));
-        rate_split(nb, &v, &u);
-        uk_kpi_set(s_ui.kpi2[2], net_readable ? v : "--", net_readable ? u : "",
-                   st->net.ifname[0] ? st->net.ifname : "—", -1, net_live);
-
         for (int i = 0; i < 3; i++) {
             uk_kpi_t *k = s_ui.kpi2[i];
             if (!k) continue;
+            if (i == 2) set_txt(k->sub, "%s", st->net.ifname[0] ? st->net.ifname : "—");
+            else (net_live ? set_num : set_txt)(k->sub, "累计 %s",
+                    fmt_cap(c1, sizeof c1, i == 0 ? st->net.tx_total_gb : st->net.rx_total_gb));
+            show(k->bar, false);
             lv_obj_set_style_text_color(k->val, uk_c(net_live ? UK_T1 : UK_T3), 0);
         }
 
@@ -5984,10 +6214,9 @@ static void refresh_body(int page, const fnos_status_t *st, const health_summary
                                          st->net.rx_kbs, st->net.tx_kbs, 20);
         uk_trend_set_range(s_ui.tr_net, 0, ymax);
         chart_range_note(s_ui.tr_net);
-        (net_live ? set_num : set_txt)(s_ui.tr_tx_lbl, "%s · 峰 %s",
-                net_readable ? fmt_rate(c1, sizeof c1, st->net.tx_kbs) : "--", fmt_rate(c2, sizeof c2, peak_tx));
-        (net_live ? set_num : set_txt)(s_ui.tr_rx_lbl, "%s · 峰 %s",
-                net_readable ? fmt_rate(c1, sizeof c1, st->net.rx_kbs) : "--", fmt_rate(c2, sizeof c2, peak_rx));
+        s_net_peak[0] = peak_tx;
+        s_net_peak[1] = peak_rx;
+        present_rates(2, net_readable);
     }
 
     /* Older collectors supply one selected interface. New frames supply all
@@ -6444,6 +6673,111 @@ static void nav_badge_sync(const fnos_status_t *st)
     } else show(s_ui.nav_badge_box, false);
 }
 
+/* Capture the selected overview reading from the same partial RGB565 buffers sent to the LCD. */
+enum { NUMBER_SHOT_FRAMES=96 };
+static struct {
+    lv_area_t box;
+    uint32_t start, count, limit, height;
+    uint32_t time[NUMBER_SHOT_FRAMES];
+    float target[NUMBER_SHOT_FRAMES];
+    fnos_shot_t kind;
+    bool active, dirty;
+} number_shot;
+
+static void number_shot_flush(lv_event_t *e)
+{
+    lv_display_t *display=lv_event_get_target(e);
+    const lv_area_t *area=lv_event_get_param(e);
+    const lv_area_t *b=&number_shot.box;
+    const lv_draw_buf_t *buf=lv_display_get_buf_active(display);
+    if (number_shot.count>=number_shot.limit) return;
+    size_t frame_size=2U*s_shot_w*number_shot.height;
+    uint8_t *dst=s_shot_px+frame_size*number_shot.count;
+    int x1=LV_MAX(0,area->x1-b->x1), y1=LV_MAX(0,area->y1-b->y1);
+    int x2=LV_MIN(2*s_shot_w-1,area->x2-b->x1);
+    int y2=LV_MIN(2*(int)number_shot.height-1,area->y2-b->y1);
+    for (int y=(y1+1)&~1;y<=y2;y+=2) {
+        const uint8_t *row=buf->data+(b->y1+y-area->y1)*buf->header.stride;
+        for (int x=(x1+1)&~1;x<=x2;x+=2) {
+            memcpy(dst+(y/2*s_shot_w+x/2)*2,row+(b->x1+x-area->x1)*2,2);
+            number_shot.dirty=true;
+        }
+    }
+    if (!lv_display_flush_is_last(display) || !number_shot.dirty) return;
+    uint32_t elapsed = lv_tick_elaps(number_shot.start);
+    if (number_shot.kind != FNOS_SHOT_TREND && number_shot.count &&
+        elapsed - number_shot.time[number_shot.count-1] < 500 &&
+        !memcmp(dst, dst-frame_size, frame_size)) {
+        number_shot.dirty = false;
+        return;
+    }
+    unsigned i=number_shot.count++;
+    number_shot.time[i]=elapsed;
+    number_shot.target[i]=(number_shot.kind==FNOS_SHOT_CPU || number_shot.kind==FNOS_SHOT_TREND) ? s_st.cpu.pct :
+                          number_shot.kind==FNOS_SHOT_RX ? s_st.net.rx_kbs : s_st.net.tx_kbs;
+    number_shot.dirty=false;
+    if (number_shot.count<number_shot.limit) memcpy(dst+frame_size,dst,frame_size);
+}
+
+static void number_shot_tick(int request)
+{
+    lv_display_t *display=lv_display_get_default();
+    if (number_shot.active && (number_shot.count>=number_shot.limit ||
+        lv_tick_elaps(number_shot.start)>=(number_shot.kind == FNOS_SHOT_TREND ? 4500U : 12000U) || s_page!=0)) {
+        lv_display_remove_event_cb_with_user_data(display,number_shot_flush,NULL);
+        number_shot.active=false;
+        s_shot_h=number_shot.count*number_shot.height;
+        atomic_store(&s_shot_ok,s_shot_h>0 && s_page==0);
+        atomic_store(&s_shot_done,true);
+    }
+    if (request==FNOS_SHOT_PAGE) {
+        if (number_shot.active) { /* One capture owns the flush buffer; fail this request now. */
+            atomic_store(&s_shot_ok,false);
+            atomic_store(&s_shot_done,true);
+        }
+        return;
+    }
+    if (request<FNOS_SHOT_CPU || request>FNOS_SHOT_TREND) return;
+    if (number_shot.active) {
+        atomic_store(&s_shot_ok,false);
+        atomic_store(&s_shot_done,true);
+        return;
+    }
+    number_shot.kind=request;
+    lv_obj_t *region = request == FNOS_SHOT_TREND ? s_ui.overview_resource[0].chart :
+                       request == FNOS_SHOT_CPU ? s_ui.overview_resource[0].value :
+                       s_ui.overview_rate[request == FNOS_SHOT_TX];
+    number_shot.count=0;
+    if (s_page==0 && region && lv_obj_is_visible(region) &&
+        lv_display_get_render_mode(display)==LV_DISPLAY_RENDER_MODE_PARTIAL &&
+        lv_display_get_color_format(display)==LV_COLOR_FORMAT_RGB565) {
+        lv_obj_get_content_coords(region,&number_shot.box);
+        if (request == FNOS_SHOT_TREND)
+            number_shot.box.x1 = LV_MAX(number_shot.box.x1, number_shot.box.x2 - 127);
+        s_shot_w=lv_area_get_width(&number_shot.box)/2;
+        number_shot.height=lv_area_get_height(&number_shot.box)/2;
+        size_t bytes=2U*s_shot_w*number_shot.height;
+        if (!s_shot_px) s_shot_px=lv_malloc(FNOS_SHOT_W*FNOS_SHOT_H*2);
+        if (s_shot_px && bytes && bytes<=FNOS_SHOT_W*FNOS_SHOT_H*2) {
+            memset(s_shot_px,0,bytes);
+            number_shot.limit=LV_MIN(NUMBER_SHOT_FRAMES,FNOS_SHOT_W*FNOS_SHOT_H*2/bytes);
+            number_shot.start=lv_tick_get();
+            number_shot.dirty=false;
+            number_shot.active=lv_display_add_event_cb(display,number_shot_flush,LV_EVENT_FLUSH_START,NULL)!=NULL;
+            if (number_shot.active) { lv_obj_invalidate(region); return; }
+        }
+    }
+    atomic_store(&s_shot_ok,false);
+    atomic_store(&s_shot_done,true);
+}
+
+void fnos_ui_print_number_shot_times(void)
+{
+    if (!fnos_ui_shot_done()) return;
+    for (unsigned i=0;i<number_shot.count;i++)
+        printf("NUMBER-FRAME %u %u %.3f\n",i,(unsigned)number_shot.time[i],(double)number_shot.target[i]);
+}
+
 static void shot_do(void)
 {
     /* 2x2 盒式降采样而不是抽点：屏幕上的细线/字在抽点下会变成摩尔纹，
@@ -6482,7 +6816,7 @@ static void shot_do(void)
     }
     if (snap) lv_draw_buf_destroy(snap);
     atomic_store_explicit(&s_shot_ok, ok, memory_order_relaxed);
-    atomic_store_explicit(&s_shot_done, true, memory_order_relaxed);
+    atomic_store(&s_shot_done,true);
 }
 
 /* 空闲窗口预建网口行壳：入页时一次建 20 行再整池布局实测 105ms 创建 + 172ms 布局。
@@ -6633,7 +6967,19 @@ static void ui_tick(lv_timer_t *t)
 #ifndef CONFIG_FNOS_UI_REFRESH_MS
 #define CONFIG_FNOS_UI_REFRESH_MS 100
 #endif
+    static uint32_t data_at;
+    static bool have_data_tick;
+    uint32_t now = lv_tick_get();
     unsigned period = fnos_ui_refresh_period_ms();
+    uint32_t age = now - data_at;
+    if (have_data_tick && age < period) {
+        if (readout_moving()) readout_frame(now);
+        unsigned left = period - age;
+        lv_timer_set_period(t, readout_moving() ? LV_MIN(left, READOUT_FRAME_MS) : left);
+        return;
+    }
+    have_data_tick = true;
+    data_at = now;
     lv_timer_set_period(t, period);
     int64_t t_bench = esp_timer_get_time();   /* 台架：这一次 tick 的总耗时（关配置时零成本） */
     uk_alloc_reset();
@@ -6693,7 +7039,7 @@ static void ui_tick(lv_timer_t *t)
        成功时整份覆盖 —— 语义与"先拷一份、再拷回来"完全一致，但少一个
        fnos_status_t 的栈上副本。这个结构有 2 KB 量级，而本函数跑在
        LVGL 任务上（栈 12 KB），UI 任务上每一百字节都值得省。 */
-    fnos_data_get(&s_st);
+    read_ui_snapshot();
     nav_badge_sync(&s_st);
     /* 预建壳排在这里：上一帧的排版在 tick 之间已经落定，此刻只有池子脏；
        放在 refresh()/历史 push 之后会连当前页的排版一起重算。 */
@@ -6759,7 +7105,9 @@ static void ui_tick(lv_timer_t *t)
     fnos_perf_layout_window(0);
 #endif
     /* 串口 'shot' 的落地点：快照必须打在刚刷完的这一帧上（排在 refresh 之后）。 */
-    if (atomic_exchange_explicit(&s_shot_req, false, memory_order_relaxed)) shot_do();
+    int shot=atomic_exchange(&s_shot_req,0);
+    number_shot_tick(shot);
+    if (shot==FNOS_SHOT_PAGE && !number_shot.active) shot_do();
     /* 串口 'temp n' 的落地点。温度块的展开态在真机上只能用手指点，而板上没有触摸
        自动化 —— 这是让"12 路网格"进实机照片的唯一通道（展开判据与 temp_toggle_cb
        一致，别再写第二套）。**必须排在 refresh() 之后**：温度块是 refresh 里建的
@@ -6773,6 +7121,7 @@ static void ui_tick(lv_timer_t *t)
         refresh();
     }
     pair_refresh();
+    if (readout_moving()) lv_timer_set_period(t, LV_MIN(period, READOUT_FRAME_MS));
     pages_warm();
     inventory_notice();
     fnos_perf_note_tick((uint32_t)(esp_timer_get_time() - t_bench), false);
@@ -7465,7 +7814,7 @@ static void motion_prepare(int from, int to, int direction)
     int64_t snapshot_recv = s_st.recv_ms;
     uint32_t snapshot_ok = s_st.ok_count, snapshot_fail = s_st.fail_count;
     bool snapshot_online = s_st.online, snapshot_ever = s_st.ever_ok;
-    fnos_data_get(&s_st);
+    read_ui_snapshot();
     if (s_st.source_seq != snapshot_seq || s_st.recv_ms != snapshot_recv ||
         s_st.ok_count != snapshot_ok || s_st.fail_count != snapshot_fail ||
         s_st.online != snapshot_online || s_st.ever_ok != snapshot_ever) {
@@ -7715,16 +8064,16 @@ void fnos_ui_request_overlay(int kind)
     atomic_store_explicit(&s_overlay_req, kind, memory_order_relaxed);                          // 只置标志，落地在 ui_tick
 }
 
-void fnos_ui_request_shot(void)
+void fnos_ui_request_shot(fnos_shot_t kind)
 {
     atomic_store_explicit(&s_shot_done, false, memory_order_relaxed);
     atomic_store_explicit(&s_shot_ok, false, memory_order_relaxed);
-    atomic_store_explicit(&s_shot_req, true, memory_order_relaxed);                           // 只置标志，落地在 ui_tick
+    atomic_store(&s_shot_req,kind);                           // 只置标志，落地在 ui_tick
 }
 
 bool fnos_ui_shot_done(void)
 {
-    return atomic_load_explicit(&s_shot_done, memory_order_relaxed);
+    return atomic_load(&s_shot_done);
 }
 
 const uint8_t *fnos_ui_shot_pixels(int *w, int *h)

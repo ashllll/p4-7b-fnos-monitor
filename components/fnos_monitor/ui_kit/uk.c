@@ -1014,11 +1014,7 @@ static trend_projection_t trend_projection(lv_obj_t *obj, lv_chart_series_t *s)
     int32_t arriving_x = INT32_MAX;
     if (t->flowing && t->duration && t->target > t->right) {
         arriving_x = t->right - t->right % TREND_UNIT + TREND_UNIT;
-        float fraction = 1.f-(float)(arriving_x-t->right)/TREND_UNIT;
-        float velocity;
-        arrival = uk_spring_value(0.f, 0.f, 1.f,
-            uk_spring_response_for(fraction*UK_MOTION_MS, UK_MOTION_MS, UK_MOTION_DAMPING, 1.f),
-            &velocity);
+        arrival = 1.f - (float)(arriving_x - t->right) / TREND_UNIT;
     }
     return (trend_projection_t){
         .arrival = arrival, .arriving_x = arriving_x,
@@ -1051,8 +1047,18 @@ static bool trend_project(lv_chart_t *chart, lv_chart_series_t *s, uint32_t inde
     }
     if (mix < 1.f && index > 0) {
         uint32_t previous = (at + chart->point_cnt - 1) % chart->point_cnt;
-        if (s->y_points[previous] != LV_CHART_POINT_NONE)
-            y = s->y_points[previous] + (y-s->y_points[previous])*mix;
+        if (s->y_points[previous] != LV_CHART_POINT_NONE) {
+            float start = s->y_points[previous];
+            if (!trend->history_hidden && index > 1 && s->x_points[at] == map->arriving_x) {
+                uint32_t older = (previous + chart->point_cnt - 1) % chart->point_cnt;
+                if (s->y_points[older] != LV_CHART_POINT_NONE) {
+                    /* Continue the incoming slope, limiting it to the measured segment. */
+                    float predicted = start + (start - s->y_points[older]);
+                    start = LV_CLAMP(fminf(start, y), predicted, fmaxf(start, y));
+                }
+            }
+            y = start + (y - start) * mix;
+        }
     }
     out->y = map->y + (map->ymax - y) * map->yscale;
     return true;
