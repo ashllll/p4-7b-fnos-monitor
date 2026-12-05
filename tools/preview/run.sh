@@ -192,6 +192,7 @@ fi
 echo "hardware inventory allocation failure and retry: PASS"
 
 # Native UI motion contracts: actual inputs, frozen telemetry and stable end frames.
+env $(preview_env_args) PREVIEW_NUMBERS=1 ./build/preview "$MATRIX/numbers"
 for mode in overlays boot-wifi reduced range narrow; do
   env $(preview_env_args) PREVIEW_DATA_MOTION="$mode" ./build/preview "$OUT_REAL/$mode"
   python3 ppm2png.py "$OUT_REAL/$mode"

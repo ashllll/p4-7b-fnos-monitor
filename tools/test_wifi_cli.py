@@ -49,7 +49,9 @@ static void fnos_net_set_credentials(const char *a,const char *b) { sets++; snpr
 static void fnos_ui_request_page(int n) { page=n; }
 static void fnos_ui_request_temp_expand(int n) { expand=n; }
 static unsigned shots; static int overlay=-2;
-static void cmd_shot(void) { shots++; }
+typedef enum { FNOS_SHOT_PAGE=1, FNOS_SHOT_CPU, FNOS_SHOT_RX, FNOS_SHOT_TX, FNOS_SHOT_TREND } fnos_shot_t;
+static fnos_shot_t shot_kind;
+static void cmd_shot(fnos_shot_t kind) { shots++; shot_kind=kind; }
 static void fnos_ui_request_overlay(int kind) { overlay=kind; }
 static void fnos_pair_tls_probe_async(void) {}
 static bool fnos_wifi_store_clear(void) { clears++;return true; }
@@ -108,13 +110,17 @@ int main(void) {
     for (unsigned i=0;i<sizeof bad/sizeof bad[0];i++) { page=expand=-1;run(bad[i]);assert(page==-1 && expand==-1); }
     run("page\t5"); assert(page==5);
     run("temp\t2147483647"); assert(page==4 && expand==INT_MAX);
-    /* shot 只认整词或空格后的 pair/detail；其余参数被拒且不截图 */
+    /* shot 只认整词或空格后的 pair/detail/numbers；其余参数被拒且不截图 */
     shots=0; overlay=-2;
     run("shot"); assert(shots==1 && overlay==-2);
     run("shot pair"); assert(shots==2 && overlay==0);
-    run("shot\tdetail"); assert(shots==3 && overlay==1);
-    run("shot pair extra"); run("shot bogus"); run("shotx");
-    assert(shots==3 && overlay==1);
+    run("shot\tdetail"); assert(shots==3 && overlay==1 && shot_kind==FNOS_SHOT_PAGE);
+    run("shot numbers"); assert(shots==4 && shot_kind==FNOS_SHOT_CPU && overlay==1);
+    run("shot rx"); assert(shots==5 && shot_kind==FNOS_SHOT_RX);
+    run("shot tx"); assert(shots==6 && shot_kind==FNOS_SHOT_TX);
+    run("shot trend"); assert(shots==7 && shot_kind==FNOS_SHOT_TREND);
+    run("shot trend extra"); run("shot numbers extra"); run("shot pair extra"); run("shot bogus"); run("shotx");
+    assert(shots==7 && overlay==1);
     run("anonymous-marker-invalid-command");
     char line[192]; memset(line,'x',sizeof line); clear_line(line,sizeof line);
     for (unsigned i=0;i<sizeof line;i++) assert(line[i]==0);

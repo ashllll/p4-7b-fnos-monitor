@@ -18,6 +18,9 @@
 """
 import argparse
 import base64
+import csv
+import re
+from pathlib import Path
 import sys
 import time
 
@@ -37,7 +40,7 @@ def drain_quiet(ser, quiet=2.0, max_s=60.0):
             return
 
 
-def read_frame(ser, timeout):
+def read_frame(ser, timeout, timeline=None):
     buf = bytearray()
     started = False
     w = h = 0
@@ -67,6 +70,9 @@ def read_frame(ser, timeout):
             except ValueError:
                 del buf[:e + 1]
                 continue
+            if timeline is not None:
+                timeline.extend((int(i),int(t),float(value)) for i,t,value in
+                                re.findall(rb"NUMBER-FRAME (\d+) (\d+) (\d+(?:\.\d+)?)\r?\n",buf[:k]))
             del buf[:e + 1]
             started = True
             deadline = time.time() + timeout      # 帧头到手后按整帧给时间（40 秒量级）
@@ -81,12 +87,14 @@ def pull_once(ser, page, overlay, out, timeout):
     if page is not None:
         # 板子刚启动时命令会丢，切页又是幂等的：发两遍，中间各排一次残渣。
         for _ in range(2):
-            ser.write(("page %d\n" % page).encode())
+            ser.write(("\npage %d\n" % page).encode())
             time.sleep(1.5)
             drain_quiet(ser, quiet=1.0, max_s=20.0)
     # 覆盖层（配对卡 / 详情抽屉）只能点开：shot pair|detail 让板子先摊开再截。
-    ser.write(("shot %s\n" % overlay).encode() if overlay else b"shot\n")
-    got = read_frame(ser, timeout)
+    # A reset can leave a partial CLI line. End it before issuing the capture command.
+    ser.write(("\nshot %s\n" % overlay).encode() if overlay else b"\nshot\n")
+    timeline=[] if overlay in ("numbers","rx","tx","trend") else None
+    got = read_frame(ser, timeout,timeline)
     if not got:
         print("没收到完整帧（%s）" % ("覆盖层" if overlay else "第 %s 页" % page), file=sys.stderr, flush=True)
         return False
@@ -105,6 +113,16 @@ def pull_once(ser, page, overlay, out, timeout):
     if len(raw) != w * h * 2:
         print("帧长不对：%d != %d" % (len(raw), w * h * 2), file=sys.stderr)
         return False
+    if timeline is not None:
+        if (not timeline or h%len(timeline) or
+            any(index!=i for i,(index,_,_) in enumerate(timeline)) or
+            any(b[1]<a[1] for a,b in zip(timeline,timeline[1:]))):
+            print("数字帧序号、时间戳或拼图高度不一致",file=sys.stderr)
+            return False
+        with Path(str(out)+".csv").open("w",newline="") as trace:
+            writer=csv.writer(trace)
+            writer.writerow(("frame","time_ms","target"))
+            writer.writerows(timeline)
     with open(out, "wb") as f:
         f.write(b"P6\n%d %d\n255\n" % (w, h))
         for i in range(0, len(raw), 2):
@@ -133,12 +151,17 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", required=True)
     ap.add_argument("--page", type=int, default=None)
-    ap.add_argument("--overlay", choices=["pair", "detail"], default=None,
+    modes=ap.add_mutually_exclusive_group()
+    modes.add_argument("--numbers",nargs="?",const="cpu",choices=("cpu","rx","tx","trend"),help="总览 CPU、网速或 CPU 趋势末端的 LCD 刷新缓冲连续帧，时间戳写到 OUT.csv")
+    modes.add_argument("--overlay", choices=["pair", "detail"], default=None,
                     help="先摊开覆盖层再截（pair=配对卡；detail=当前页第一行的详情，配合 --page 1/2/3）")
     ap.add_argument("--out", required=True)
     ap.add_argument("--timeout", type=float, default=240.0)
     a = ap.parse_args()
-    pull(a.port, a.page, a.overlay, a.out, a.timeout)
+    if a.numbers and a.page not in (None,0):
+        ap.error("--numbers requires the overview page")
+    mode = "numbers" if a.numbers=="cpu" else a.numbers or a.overlay
+    pull(a.port, 0 if a.numbers else a.page, mode, a.out, a.timeout)
 
 
 if __name__ == "__main__":

@@ -127,6 +127,8 @@ def main():
 #include <stdlib.h>
 #include <string.h>
 #include "fnos_data.h"
+#include "fnos_readout.h"
+static fnos_sample_clock_t s_sample_clock;
 #include "cJSON.h"
 
 /* 抠出来的这几段会用到三个文件级静态：
