@@ -19,6 +19,12 @@ ADR-0001～0007 记录现有原生固件的选择与后续演进；ADR-0008 起�
 | [0009](0009-jpeg-remote-display-poc.md) | proposed：JPEG 全帧与浏览器触摸注入，先做性能去留验证 |
 | [0010](0010-fnos-michka-data-adapter.md) | proposed：保留 fnOS 采集器和状态语义，以适配器／扩展接入 |
 | [0011](0011-michka-upstream-license-inheritance.md) | accepted：继承上游 CC BY-NC 4.0，保留独立代码和第三方原许可 |
+| [0012](0012-numeric-roll.md) | 单项读数线性插值，字形呈现由 0014 定义 |
+| [0013](0013-telemetry-readout-window.md) | CPU 与主网口的采样见 0015，呈现见 0016 |
+| [0014](0014-telemetry-linear-counter.md) | 同单位读数在固定基线上匀速计数，上下行独立选择单位 |
+| [0015](0015-sliding-readouts.md) | 五秒时间加权均值与网速单位（KB 档取整由 0017 修订） |
+| [0016](0016-linear-live-telemetry.md) | CPU 与主网口按样本更新滑动均值，逐帧线性过渡（上行限速由 0017 修订） |
+| [0017](0017-tx-slew-and-integer-kb.md) | 上行纳入十进限速，速率读数 KB 档取整 |
 
 michka 的 [PRD、架构、迁移与验收文档](../michka/README.md) 是新路线的维护入口；它们不改变当前固件已验证范围。
 
