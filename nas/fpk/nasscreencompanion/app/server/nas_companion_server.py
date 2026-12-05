@@ -918,9 +918,8 @@ class Handler(BaseHTTPRequestHandler):
             token = auth[7:].strip()
         if not token:
             token = self.headers.get("X-Token") or ""
-        if not token:
-            token = (urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-                     .get("token", [""])[0])
+        # 审计 B04：不再接受 ?token= 回退——令牌进 URL 会留在访问日志与代理记录里；
+        # 固件与管理 UI 本来就只发 X-Token 头（legacy fnos-agent.py 不受影响）。
         ok, dev = self.server.state.check_token(token)
         if not ok:
             return False, ("未配对：请在 NAS 管理页生成配对码，"
@@ -968,7 +967,8 @@ class Handler(BaseHTTPRequestHandler):
             self._route_get(path, q)
         except Exception as exc:                   # noqa: BLE001
             log("处理 %s 出错：%s: %s", path, type(exc).__name__, exc)
-            self._err(500, "%s: %s" % (type(exc).__name__, exc))
+            # 审计 B13：异常细节只进日志，不回显给客户端
+            self._err(500, "内部错误（详见 NAS 日志）")
 
     def do_POST(self):
         # Auth/unknown/no-body routes may leave bytes unread. Never reinterpret
@@ -988,7 +988,7 @@ class Handler(BaseHTTPRequestHandler):
             self._err(400, str(exc))
         except Exception as exc:                   # noqa: BLE001
             log("处理 %s 出错：%s: %s", path, type(exc).__name__, exc)
-            self._err(500, "%s: %s" % (type(exc).__name__, exc))
+            self._err(500, "内部错误（详见 NAS 日志）")
 
     # -- 只读端点（两个面都能访问）
     def _route_get(self, path, q):
@@ -1119,7 +1119,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             return self._send(200, coll.read_snapshot().body)
 
-        return self._err(404, "not found: " + path)
+        # 审计 B13：不回显请求路径
+        return self._err(404, "not found")
 
     # -- 写端点
     def _route_post(self, path, q):
@@ -1211,7 +1212,8 @@ class Handler(BaseHTTPRequestHandler):
             st.stop_requested.set()
             return
 
-        return self._err(404, "not found: " + path)
+        # 审计 B13：不回显请求路径
+        return self._err(404, "not found")
 
     # ---- 配置写入
     def _apply_config(self, body):

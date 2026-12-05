@@ -917,20 +917,25 @@ static void do_pair(void)
     }
     free(rx);
 
-    /* 先取得发布锁，再做持久化；不能保存成功后因锁失败跳过内存发布却报成功。
-       NVS 是低频配对任务中的同步操作；持锁期间 getter 会等待，设备延迟待实测。 */
+    /* 审计 B27：NVS 写在锁外——flash 提交要几百毫秒，持锁期间 getter
+       （portMAX_DELAY）全被卡住，UI 跟着冻。唯一写者是配对任务，先落盘
+       再短暂持锁发布即可；发布前锁拿不到（仅 s_lock 未初始化）时重试配对
+       会重走 nvs_save，写同一份凭据，幂等无害。 */
+    if (s_cancel_requested)
+        return; /* 落盘前先看取消，否则取消的配对会留在 NVS 里重启复活。
+                   落盘这几百毫秒里才到达的取消由锁内复检拦下：那种情况下
+                   NVS 已有凭据而内存未发布，重试配对写同一份，无碍。 */
+    if (!nvs_save(next)) {
+        set_view(FNOS_PAIR_FAILED, "证书已获取，但写入本地存储器失败");
+        return;
+    }
     if (!s_lock || xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) {
-        ESP_LOGE(TAG, "pair commit lock unavailable; NVS unchanged");
+        ESP_LOGE(TAG, "pair commit lock unavailable after NVS save");
         set_view(FNOS_PAIR_FAILED, "配对失败，请重试");
         return;
     }
     if (s_cancel_requested) {
         xSemaphoreGive(s_lock);
-        return;
-    }
-    if (!nvs_save(next)) {
-        xSemaphoreGive(s_lock);
-        set_view(FNOS_PAIR_FAILED, "证书已获取，但写入本地存储器失败");
         return;
     }
     s_cfg = *next;
@@ -947,14 +952,15 @@ static void do_forget(void)
 {
     /* 擦除/提交失败就不能说"已清除"：用户会以为 NAS 上的设备记录也一并失效了，
        而重启后旧配对原样回来（审计 N2）。保持内存态不动，让界面如实显示失败。 */
-    if (!s_lock || xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) {
-        ESP_LOGE(TAG, "pair erase lock unavailable; NVS unchanged");
-        set_view(FNOS_PAIR_FAILED, "清除配对失败，请重试");
+    /* 审计 B27：同 do_pair_commit，nvs_wipe 挪到锁外；wipe 幂等，
+       发布前失败再点一次清除即可。 */
+    if (!nvs_wipe()) {
+        set_view(FNOS_PAIR_FAILED, "清除配对失败（NVS 写入错误），请重试");
         return;
     }
-    if (!nvs_wipe()) {
-        xSemaphoreGive(s_lock);
-        set_view(FNOS_PAIR_FAILED, "清除配对失败（NVS 写入错误），请重试");
+    if (!s_lock || xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) {
+        ESP_LOGE(TAG, "pair erase lock unavailable after NVS wipe");
+        set_view(FNOS_PAIR_FAILED, "清除配对失败，请重试");
         return;
     }
     memset(&s_cfg, 0, sizeof(s_cfg));

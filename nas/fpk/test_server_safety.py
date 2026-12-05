@@ -16,6 +16,22 @@ spec.loader.exec_module(m)
 
 
 class Safety(unittest.TestCase):
+    def test_query_token_rejected_and_404_does_not_echo_path(self):
+        # 审计 B04：?token= 不再参与鉴权，只有 Authorization/X-Token 头可以。
+        h = self.handler()
+        h.client_address = ('127.0.0.1', 0)
+        h.headers = {}
+        h.path = '/api/v1/status?token=test-only-token'
+        self.assertFalse(h._telemetry_ok()[0])
+        h.headers = {'X-Token': 'test-only-token'}
+        self.assertTrue(h._telemetry_ok()[0])
+        # 审计 B13：404 响应体不回显请求路径。
+        sent = []
+        h._send = lambda code, body: sent.append((code, body))
+        h._route_get('/no-such-endpoint-zz', {})
+        self.assertEqual(sent[0][0], 404)
+        self.assertNotIn('no-such-endpoint-zz', str(sent[0][1]))
+
     def setUp(self):
         self.cfg = copy.deepcopy(m.DEFAULT_CONFIG)
         self.cfg['devices'] = [{'name': 'test', 'last4': 'last',

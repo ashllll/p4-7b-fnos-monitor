@@ -99,7 +99,7 @@ typedef struct {
 #define PAIR_STEPS      3
 
 /* ── 板上配网卡的几何与状态（定义在 s_ui 之前：结构体里要按这些尺寸开数组） ── */
-#define WIFI_AP_ROWS  7          /* 扫描列表一屏显示几条（按信号取前 7） */
+#define WIFI_AP_ROWS  7          /* 一屏大约能看到几条；列表按扫描结果建行到 FNOS_AP_MAX，池可滚动（审计 B32） */
 #define WIFI_KB_KEYS  40         /* 10 + 10 + 9 + 9 + 2 */
 #define WIFI_PW_MAX   63         /* WPA2 口令最长 63 个 ASCII 字符 */
 #define WIFI_SSID_MAX 32
@@ -122,7 +122,7 @@ static struct {
     lv_obj_t *nav_badge_box;
     lv_obj_t *nav_lbl[FNOS_UI_PAGE_COUNT];
     lv_obj_t *nav_icon[FNOS_UI_PAGE_COUNT];
-    lv_obj_t *nav_mark[FNOS_UI_PAGE_COUNT];
+    lv_obj_t *nav_mark[FNOS_UI_PAGE_COUNT], *nav_tracer;
     /* 顶栏 */
     lv_obj_t *h_date, *h_clock, *h_fresh, *h_chip, *h_bars[4];
     lv_obj_t *overview_note;
@@ -209,7 +209,7 @@ static struct {
     lv_obj_t *wifi_btn, *wifi_btn_lbl;       /* 顶栏那颗常驻按钮 */
     lv_obj_t *wifi_card, *wifi_title, *wifi_hint, *wifi_list_hint;
     lv_obj_t *wifi_ap_pool;                  /* 扫描结果：一列行的自适应池 */
-    uk_row_t *wifi_ap_row[WIFI_AP_ROWS];
+    uk_row_t *wifi_ap_row[FNOS_AP_MAX];   /* 审计 B32：行跟着扫描结果建，不按型号或屏高裁 */
     int       wifi_ap_made;
     lv_obj_t *wifi_foot;                     /* 底部一行：各阶段的键都建在这里，按阶段显隐 */
     lv_obj_t *wifi_input_panel, *wifi_ssid_box, *wifi_ssid_lbl;
@@ -276,7 +276,7 @@ static atomic_int    s_overlay_req = -1;      /* 串口 'shot pair|detail'：先
    用 LVGL 的分配器而不是 heap_caps —— 主机预览也编这份文件，少一个替身。 */
 #define FNOS_SHOT_W 512
 #define FNOS_SHOT_H 300
-static atomic_bool    s_shot_req;      /* 只置标志，落地在 ui_tick */
+static atomic_int     s_shot_req;      /* 只置标志，落地在 ui_tick */
 static atomic_bool    s_shot_done;
 static atomic_bool    s_shot_ok;
 static uint8_t       *s_shot_px;
@@ -478,26 +478,33 @@ static const char *fmt_cap(char *b, size_t n, double gb)
 static const char *fmt_rate(char *b, size_t n, float kbs)
 {
     /* 先进位再选单位：1023.7 KB/s 显示 1.0 MB/s，而不是 "1024 KB/s"。 */
-    if (kbs >= 1048575.5f)   snprintf(b, n, "%.1f GB/s", kbs / 1048576.0f);
+    if (!isfinite(kbs) || kbs < 0) snprintf(b, n, "--");
+    else if (kbs >= 1048064.0f) snprintf(b, n, "%.1f GB/s", kbs / 1048576.0f);
     else if (kbs >= 1023.5f) snprintf(b, n, "%.1f MB/s", kbs / 1024.0f);
     else if (kbs >= 10.0f)   snprintf(b, n, "%.0f KB/s", kbs);
     else                     snprintf(b, n, "%.1f KB/s", kbs);
     return b;
 }
 
-/* Use the raw window's scale for primary live readings. A brief drop must not
-   rewrite 0.95 MB/s as 973 KB/s, then flip it back on the next sample. */
-static const char *fmt_rate_window(char *b, size_t n, float kbs, double window_peak)
+/* Keep a direction's unit across small excursions below its promotion threshold. */
+static unsigned rate_scale(float kbs, unsigned previous)
 {
-    double peak = fmax(window_peak, kbs);
-    double divisor = peak >= 1048576.0 ? 1048576.0 : peak >= 1024.0 ? 1024.0 : 1.0;
-    const char *unit = divisor == 1048576.0 ? "GB/s" : divisor == 1024.0 ? "MB/s" : "KB/s";
-    /* Retain two significant decimal places below one; avoid rounding a small
-       nonzero reading to a false zero when a large historical spike sets scale. */
-    double value = kbs / divisor;
-    int precision = value > 0 && value < 1 ? (int)ceil(-log10(value)) + 1 : 1;
-    if (precision > 3) snprintf(b, n, "%.2g %s", value, unit);
-    else snprintf(b, n, "%.*f %s", precision, value, unit);
+    if (kbs>=1023.5f*1024.0f || (previous==2 && kbs>=0.9f*1048576)) return 2;
+    if (kbs>=1023.5f || (previous>=1 && kbs>=0.9f*1024)) return 1;
+    return 0;
+}
+
+static const char *fmt_readout_rate(char *b, size_t n, float kbs, unsigned scale)
+{
+    static const char *const units[]={"KB/s","MB/s","GB/s"};
+    if (!isfinite(kbs) || kbs < 0) { snprintf(b, n, "--"); return b; }
+    double value=kbs/(scale==2 ? 1048576.0 : scale==1 ? 1024.0 : 1.0);
+    /* ADR-0017: KB/s fills at ones digit; MB/s and GB/s keep ADR-0015 decimals. */
+    int precision=scale ? (value<10 ? 2 : 1) : (value>=10 ? 0 : 1);
+    if (value>=999.95) precision=0; /* Four integer digits fill the overview rate field. */
+    if (value>0 && value<1) precision=(int)ceil(-log10(value))+1;
+    if (precision>3) snprintf(b,n,"%.2g %s",value,units[scale]);
+    else snprintf(b,n,"%.*f %s",precision,value,units[scale]);
     return b;
 }
 
@@ -715,7 +722,21 @@ static void foot_band_cb(lv_event_t *e) { (void)e; fnos_ui_set_page(5); }
 /* Seven persistent surfaces share the existing LVGL scheduler and damping path. */
 typedef struct { lv_obj_t *obj; bool visible, active; } overlay_fade_t;
 static overlay_fade_t s_overlay_fades[7];
-static lv_obj_t *s_overlay_guard;
+static lv_obj_t *s_overlay_guard, *s_held_nav;
+static int32_t s_hold_progress;
+static lv_obj_t *s_motion_preview;
+static lv_point_t s_detail_entry;
+
+static void motion_preview_cb(lv_event_t *e)
+{
+    lv_obj_t *row = lv_obj_get_parent(lv_event_get_current_target(e));
+    if (!s_motion_preview) {
+        s_motion_preview = uk_motion_preview_create(lv_obj_get_parent(row));
+        if (!s_motion_preview) return;
+        lv_obj_move_to_index(s_motion_preview, lv_obj_get_index(row)+1);
+    }
+    uk_motion_preview_play(s_motion_preview);
+}
 
 static bool overlay_busy(void)
 {
@@ -739,18 +760,24 @@ static void overlay_guard_sync(void)
     }
 }
 
-static void overlay_finish(overlay_fade_t *fade)
-{
-    fade->active = false;
-    lv_obj_set_style_opa(fade->obj, fade->visible ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
-    show(fade->obj, fade->visible);
-    overlay_guard_sync();
-}
-
 static void overlay_exec(void *var, int32_t value)
 {
     overlay_fade_t *fade = var;
     lv_obj_set_style_opa(fade->obj, (lv_opa_t)value, 0);
+    lv_obj_t *panel = fade->obj == s_ui.detail_mask ? s_ui.detail_card : fade->obj;
+    int32_t offset = (LV_OPA_COVER - value) * UK_S4 / LV_OPA_COVER;
+    if (fade->obj == s_ui.detail_mask) {
+        lv_obj_set_style_translate_x(panel, s_detail_entry.x*(LV_OPA_COVER-value)/LV_OPA_COVER, 0);
+        lv_obj_set_style_translate_y(panel, s_detail_entry.y*(LV_OPA_COVER-value)/LV_OPA_COVER, 0);
+    } else lv_obj_set_style_translate_y(panel, offset, 0);
+}
+
+static void overlay_finish(overlay_fade_t *fade)
+{
+    fade->active = false;
+    overlay_exec(fade, fade->visible ? LV_OPA_COVER : LV_OPA_TRANSP);
+    show(fade->obj, fade->visible);
+    overlay_guard_sync();
 }
 
 static void overlay_done(lv_anim_t *anim) { overlay_finish(anim->var); }
@@ -812,6 +839,10 @@ static void overlay_settle(void)
 static void p3_overlay_sync(void)
 {
     if (!s_ui.p3_note) return;
+    if (!s_diagnostics && s_motion_preview) {
+        lv_obj_delete(s_motion_preview);
+        s_motion_preview = NULL;
+    }
     bool any = s_diagnostics || s_pair_open || s_wifi_open;
     const lv_font_t *clock_font = any ? UK_FONT_NUM_20 : UK_FONT_NUM_32;
     lv_obj_set_style_text_font(s_ui.h_clock, clock_font, 0);
@@ -847,6 +878,7 @@ static void motion_toggle_cb(lv_event_t *e)
     if (motion_reduced()) {
         fnos_ui_motion_settle();
         uk_anim_settle(s_ui.screen);
+        if (s_motion_preview) uk_motion_preview_play(s_motion_preview);
     }
     theme_apply();
     set_txt(s_ui.agent_detail[UI_AGENT_ROWS - 1], "%s", motion_reduced() ? "精简" : "完整");
@@ -1001,6 +1033,8 @@ static void nav_icon_draw(lv_event_t *e)
     lv_obj_get_coords(box, &bounds);
     int32_t size = LV_MIN(lv_area_get_width(&bounds), lv_area_get_height(&bounds));
     if (size <= 0) return;
+    if (!motion_reduced() && lv_obj_get_parent(box) == s_held_nav)
+        size = LV_MAX(1, size-UK_S1);
     int32_t x = bounds.x1 + (lv_area_get_width(&bounds) - size) / 2;
     int32_t y = bounds.y1 + (lv_area_get_height(&bounds) - size) / 2;
     lv_draw_line_dsc_t line;
@@ -1111,7 +1145,7 @@ static void theme_apply(void)
         lv_obj_set_style_radius(b, UK_RADIUS, 0);
         if (s_ui.nav_mark[i]) {
             lv_obj_set_style_shadow_opa(s_ui.nav_mark[i], 0, 0);
-            show(s_ui.nav_mark[i], on);
+            show(s_ui.nav_mark[i], on && lv_obj_has_flag(s_ui.nav_tracer, LV_OBJ_FLAG_HIDDEN));
         }
         /* Accent text is checked against the selected surface by the preview audit. */
         if (s_ui.nav_icon[i]) {
@@ -1138,6 +1172,47 @@ static void theme_apply(void)
     }
 }
 
+static void nav_hold_step(void *button, int32_t progress)
+{
+    s_hold_progress = progress;
+    lv_obj_invalidate(button);
+}
+
+static void nav_hold_cb(lv_event_t *e)
+{
+    lv_obj_t *button = lv_event_get_current_target(e);
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_DRAW_POST) {
+        if (s_held_nav != button || motion_reduced() || !s_hold_progress) return;
+        lv_area_t box;
+        lv_obj_get_content_coords(button, &box);
+        int center = (box.x1+box.x2)/2;
+        int half = lv_area_get_width(&box) * s_hold_progress / 240;
+        box.x1 = center-half;
+        box.x2 = center+half;
+        box.y1 = box.y2-1;
+        lv_draw_rect_dsc_t d;
+        lv_draw_rect_dsc_init(&d);
+        d.bg_color = uk_c(UK_BLUE_TXT);
+        lv_draw_rect(lv_event_get_layer(e), &d, &box);
+    } else if (code == LV_EVENT_PRESSED && !motion_reduced()) {
+        s_held_nav = button;
+        s_hold_progress = 0;
+        lv_anim_t a;
+        lv_anim_init(&a);
+        lv_anim_set_var(&a, button);
+        lv_anim_set_values(&a, 0, 100);
+        lv_anim_set_delay(&a, 140);
+        lv_anim_set_duration(&a, 420);
+        lv_anim_set_exec_cb(&a, nav_hold_step);
+        lv_anim_start(&a);
+    } else if ((code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) && s_held_nav == button) {
+        lv_anim_delete(button, nav_hold_step);
+        s_held_nav = NULL;
+        nav_hold_step(button, 0);
+    }
+}
+
 static void build_rail(lv_obj_t *rail)
 {
     s_ui.rail = rail;
@@ -1156,6 +1231,7 @@ static void build_rail(lv_obj_t *rail)
         /* A press acknowledges input immediately without moving the dock. */
         lv_obj_set_style_bg_color(b, uk_c(UK_NAV_SEL), LV_STATE_PRESSED);
         lv_obj_set_style_border_opa(b, UK_FOCUS_RING_OPA, LV_STATE_PRESSED);
+        lv_obj_add_event_cb(b, nav_hold_cb, LV_EVENT_ALL, NULL);
         s_ui.nav[i] = b;
         s_ui.nav_mark[i] = icon_px(b, UK_S5, UK_S1, 1);
         lv_obj_add_flag(s_ui.nav_mark[i], LV_OBJ_FLAG_IGNORE_LAYOUT);
@@ -1169,6 +1245,9 @@ static void build_rail(lv_obj_t *rail)
         not_clickable(s_ui.nav_lbl[i]);
         lv_obj_add_event_cb(b, nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
     }
+    s_ui.nav_tracer = icon_px(rail, UK_S5, UK_S1, UK_S1);
+    lv_obj_add_flag(s_ui.nav_tracer, LV_OBJ_FLAG_FLOATING | LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_style_bg_color(s_ui.nav_tracer, uk_c(UK_BLUE_TXT), 0);
     /* 配对不再占一格导航（它不是一页）：入口在顶栏，见 build_header。
        告警角标：默认页看不到告警带，入口本身必须能报数（05-limits 8 条事件）。 */
     s_ui.nav_badge_box = lv_obj_create(s_ui.nav[FNOS_UI_PAGE_COUNT - 1]);
@@ -1474,7 +1553,7 @@ static void ring_reading_fit(overview_resource_t *r, int32_t ring, int32_t strok
     if (r->num_mask && r->fitted_inner == inner) return;
     lv_point_t big;
     char maximum[16];
-    snprintf(maximum, sizeof maximum, "%ld", (long)(lv_arc_get_max_value(r->gauge) / UK_METER_SCALE));
+    snprintf(maximum, sizeof maximum, "%ld.0", (long)(lv_arc_get_max_value(r->gauge) / UK_METER_SCALE));
     lv_text_get_size(&big, maximum, UK_FONT_NUM_44, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
     const bool wide = big.x <= inner;
     const lv_font_t *font = wide ? UK_FONT_NUM_44 : UK_FONT_NUM_32;
@@ -1514,7 +1593,7 @@ static lv_obj_t *overview_resource_create(lv_obj_t *parent, lv_obj_t *history_pa
     lv_obj_t *metric = uk_row_box(body, 0);
     r->metric = metric;
     lv_point_t value_size;
-    lv_text_get_size(&value_size,"100",number,0,0,LV_COORD_MAX,LV_TEXT_FLAG_NONE);
+    lv_text_get_size(&value_size,"100.0",number,0,0,LV_COORD_MAX,LV_TEXT_FLAG_NONE);
     /* Size the ring around its widest reading, including both strokes and
        inner breathing room; font height alone makes three digits hit the arc. */
     const int32_t inner = value_size.x;
@@ -1664,6 +1743,8 @@ static void entity_open_row(uk_row_t *row)
     /* 先把行上的内容整段抄走：page_motion_settle() 可能同步跑 refresh()，
        rows_sync() 会删掉当前行，之后再读 row 就是已释放内存。
        不能用定长 snprintf——长名字会在 UTF-8 中间截断，屏上出现乱码。 */
+    lv_area_t source;
+    lv_obj_get_coords(row->row, &source);
     const char *p1 = lv_label_get_text(row->name1);
     const char *p2 = lv_label_get_text(row->name2);
     const char *pv = lv_label_get_text(row->val);
@@ -1744,6 +1825,9 @@ static void entity_open_row(uk_row_t *row)
     bool wide = w >= UK_DETAIL_WIDTH + UK_LIST_MIN_WIDTH;
     lv_obj_set_width(s_ui.detail_card, wide ? UK_DETAIL_WIDTH : LV_PCT(100));
     lv_obj_set_flex_align(s_ui.detail_mask, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+    int32_t dest_x = wide ? workspace.x2-UK_DETAIL_WIDTH/2 : (workspace.x1+workspace.x2)/2;
+    s_detail_entry.x = LV_CLAMP(-UK_S6, ((source.x1+source.x2)/2-dest_x)/6, UK_S6);
+    s_detail_entry.y = LV_CLAMP(-UK_S6, (source.y1+source.y2-workspace.y1-workspace.y2)/12, UK_S6);
     overlay_target(s_ui.detail_mask, true);
     lv_obj_scroll_to_y(uk_card_body(s_ui.detail_card), 0, LV_ANIM_OFF);
 }
@@ -2317,6 +2401,8 @@ static void build_p3(lv_obj_t *page)
         lv_obj_add_event_cb(wifi_entry, wifi_btn_cb, LV_EVENT_CLICKED, NULL);
         lv_obj_t *pair_entry = flex_btn(ent, "设备配对", BTN_SECONDARY, UK_FONT_CJK_16, 0);
         lv_obj_add_event_cb(pair_entry, pair_btn_cb, LV_EVENT_CLICKED, NULL);
+        lv_obj_t *preview = flex_btn(ent, "动效预览", BTN_SECONDARY, UK_FONT_CJK_16, 0);
+        lv_obj_add_event_cb(preview, motion_preview_cb, LV_EVENT_CLICKED, NULL);
         uk_hairline(body);
         lv_point_t key_size;
         lv_text_get_size(&key_size, "固件内存", UK_FONT_CJK_16, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
@@ -3082,6 +3168,31 @@ static void field_focus(lv_obj_t *box, bool on)
     lv_obj_set_style_border_width(box, on ? 2 : 1, 0);
 }
 
+static lv_obj_t *s_scan_spinner;
+
+static void wifi_scan_spinner(bool scanning)
+{
+    if (!scanning || motion_reduced()) {
+        if (s_scan_spinner) {
+            lv_obj_delete(s_scan_spinner);
+            s_scan_spinner = NULL;
+            lv_obj_set_style_pad_left(s_ui.wifi_list_hint, 0, 0);
+        }
+        return;
+    }
+    if (s_scan_spinner) return;
+    s_scan_spinner = lv_spinner_create(s_ui.wifi_list_hint);
+    if (!s_scan_spinner) return;
+    lv_obj_remove_flag(s_scan_spinner, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(s_scan_spinner, 12, 12);
+    lv_obj_set_style_pad_all(s_scan_spinner, 0, 0);
+    lv_obj_set_style_arc_width(s_scan_spinner, 2, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(s_scan_spinner, 2, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(s_scan_spinner, uk_c(UK_BLUE_TXT), LV_PART_INDICATOR);
+    lv_obj_set_style_pad_left(s_ui.wifi_list_hint, UK_S4, 0);
+    lv_obj_align(s_scan_spinner, LV_ALIGN_LEFT_MID, -UK_S4, 0);
+}
+
 static void wifi_set_stage(int st)
 {
     static const char *const steps[] = { "1 / 3 · 选择网络", "2 / 3 · 连接凭据", "3 / 3 · 接入结果" };
@@ -3092,6 +3203,7 @@ static void wifi_set_stage(int st)
         s_wifi_reveal = false;
         wifi_render_input();
     }
+    if (st != WIFI_ST_SCAN) wifi_scan_spinner(false);
     s_wifi_stage = st;
     s_wifi_err[0] = 0;
     bool scan = (st == WIFI_ST_SCAN), pass = (st == WIFI_ST_PASS), link = (st == WIFI_ST_LINK);
@@ -3130,7 +3242,7 @@ static void wifi_build(lv_obj_t *page)
     /* ── ① 扫描：网络行（整行可点） + 一句说明 + 底部三键 ─────────────── */
     s_ui.wifi_ap_pool = uk_pool_create(body, 860);     /* 一列：SSID 不做缩写 */
     s_ui.wifi_ap_made = 0;
-    for (int i = 0; i < WIFI_AP_ROWS; i++) s_ui.wifi_ap_row[i] = NULL;
+    for (int i = 0; i < FNOS_AP_MAX; i++) s_ui.wifi_ap_row[i] = NULL;
 
     s_ui.wifi_list_hint = uk_label(body, UK_FONT_CJK_12, UK_T3, "正在扫描…");
     lv_obj_set_width(s_ui.wifi_list_hint, LV_PCT(100));
@@ -3238,7 +3350,7 @@ static void wifi_build(lv_obj_t *page)
 
 static void wifi_show(bool on)
 {
-    if (!on) wifi_clear_password();
+    if (!on) { wifi_clear_password(); wifi_scan_spinner(false); }
     if (on) page_motion_settle();
     s_wifi_open = on;
     if (!s_ui.wifi_card) return;
@@ -3284,17 +3396,25 @@ static const char *wifi_stage_hint(void)
                              : "输入这个网络的口令（区分大小写）";
     case WIFI_ST_LINK:
         return "用刚填的凭据连过去，成功后会写进板子的 NVS，下次开机自动连";
-    default:
+    default: {
+        static char scan_hint[128];   /* 审计 B32：超过一屏时给出真实条数并提示可滚动 */
+        fnos_ap_t probe[FNOS_AP_MAX];
+        int got = fnos_net_scan_results(probe, FNOS_AP_MAX);
+        if (got > WIFI_AP_ROWS) {
+            snprintf(scan_hint, sizeof scan_hint,
+                     "板子的 Wi-Fi 是 2.4G，这里只列 2.4G 的网络（按信号从强到弱，共 %d 个，上下滑动看全）", got);
+            return scan_hint;
+        }
         return "板子的 Wi-Fi 是 2.4G，所以这里只列 2.4G 的网络（按信号从强到弱）";
+    }
     }
 }
 
-/* 扫描列表：行数固定建好（WIFI_AP_ROWS 行），用不上的隐藏 —— 与页面其他列表同规矩 */
+/* 扫描列表：按实际结果建行（上限 FNOS_AP_MAX，池可滚动），不再截成固定 7 行（审计 B32） */
 static void wifi_fill_list(void)
 {
     fnos_ap_t aps[FNOS_AP_MAX];
     int n = fnos_net_scan_results(aps, FNOS_AP_MAX);
-    if (n > WIFI_AP_ROWS) n = WIFI_AP_ROWS;
     if (n > s_ui.wifi_ap_made) {                     /* 按需建行：事件回调只认行下标 */
         for (int i = s_ui.wifi_ap_made; i < n; i++) {
             uk_row_t *r = uk_row_create(s_ui.wifi_ap_pool, true, false);
@@ -3316,7 +3436,7 @@ static void wifi_fill_list(void)
         }
         s_ui.wifi_ap_made = n;
     } else if (n < s_ui.wifi_ap_made) {
-        row_trim(s_ui.wifi_ap_row, &s_ui.wifi_ap_made, WIFI_AP_ROWS, n);
+        row_trim(s_ui.wifi_ap_row, &s_ui.wifi_ap_made, FNOS_AP_MAX, n);
     }
     for (int i = 0; i < n; i++) {
         const fnos_ap_t *a = &aps[i];
@@ -3336,7 +3456,9 @@ static void wifi_fill_list(void)
     pool_layout(&s_wifi_ap_n, &s_wifi_ap_w, &s_wifi_ap_h, n, s_ui.wifi_ap_pool, 860, false, NULL);
 
     if (!s_ui.wifi_list_hint) return;
-    if (fnos_net_scan_busy())        set_txt(s_ui.wifi_list_hint, "%s", "正在扫描…");
+    bool scanning = fnos_net_scan_busy();
+    wifi_scan_spinner(scanning);
+    if (scanning)                    set_txt(s_ui.wifi_list_hint, "%s", "正在扫描…");
     else if (fnos_net_scan_failed()) set_txt(s_ui.wifi_list_hint, "%s",
                                              "扫描没成功：Wi-Fi 还没起好，点「重新扫描」再试一次");
     else if (n == 0)                 set_txt(s_ui.wifi_list_hint, "%s",
@@ -3440,7 +3562,7 @@ static void wifi_pick(const fnos_ap_t *a)
 static void wifi_ap_cb(lv_event_t *e)
 {
     int slot = (int)(intptr_t)lv_event_get_user_data(e);
-    if (slot < 0 || slot >= WIFI_AP_ROWS || !s_ui.wifi_ap_row[slot]) return;
+    if (slot < 0 || slot >= FNOS_AP_MAX || !s_ui.wifi_ap_row[slot]) return;
     /* 列表按扫描顺序填；扫描结果随时会重排，不能拿建行时的下标直接索引
        重扫后的数组（中间那一小段时间会点错网络）。用行上当前的 SSID 找。 */
     const char *want = lv_label_get_text(s_ui.wifi_ap_row[slot]->name1);
@@ -3918,6 +4040,13 @@ static void pair_refresh(void)
     previous_stage = stage;
 }
 
+static void hint_wobble(void *label, int32_t phase)
+{
+    float t = phase / 100.f;
+    int32_t x = (int32_t)lroundf(UK_S2 * (1.f-t) * sinf(t*12.56637f));
+    lv_obj_set_style_translate_x(label, x, 0);
+}
+
 /* 数字键盘：0..9 追加、10 退格、11 提交。 */
 static void pair_pad_cb(lv_event_t *e)
 {
@@ -3935,6 +4064,15 @@ static void pair_pad_cb(lv_event_t *e)
             snprintf(s_pair_hint, sizeof s_pair_hint, "配对码是 6 位数字，还差 %d 位",
                      PAIR_CODE_LEN - s_pair_len);
             s_pair_hint_stage = PST_CODE;
+            if (!motion_reduced()) {
+                lv_anim_t a;
+                lv_anim_init(&a);
+                lv_anim_set_var(&a, s_ui.pair_code_sub);
+                lv_anim_set_values(&a, 0, 100);
+                lv_anim_set_exec_cb(&a, hint_wobble);
+                lv_anim_set_duration(&a, UK_REVEAL_MS);
+                if (!lv_anim_start(&a)) hint_wobble(s_ui.pair_code_sub, 100);
+            }
         } else {
             fnos_pair_begin(s_pair_code);
             /* 码本身留着：核对指纹那一步要能看见"我提交的是哪 6 位"，
@@ -4099,21 +4237,30 @@ static int s_tgrp_capacity;
 static int        s_tgrp_n;
 /* 分组：temps[] 已按 (dev, ch) 排好（fnos_data.c 的 temp_cmp），同设备必然相邻。
    dn 重名（同型号多块盘）时把 dev 附上 —— 否则用户看到的是"N 份一模一样的行"。 */
+static int64_t s_tgrp_seq, s_tgrp_ts;   /* 审计 B21：分组跟着快照走，同一帧不重算 */
+static int s_temp_hidden;               /* 审计 B23：因内存不足没上屏的设备数 */
 static bool temp_groups(void)
 {
     const fnos_status_t *st = &s_st;
     const int n = st->ntemps;
+    if ((st->source_seq || st->source_ts_ms) && s_tgrp_n > 0 &&
+        st->source_seq == s_tgrp_seq && st->source_ts_ms == s_tgrp_ts)
+        return true;      /* 数据帧没换：沿用上一次分组，不每帧全量重算 */
     for (int i = 0; i < s_tgrp_n; i++) { lv_free(s_tgrp[i].name); s_tgrp[i].name = NULL; }
     s_tgrp_n = 0; /* Old dev pointers belong to the previous snapshot. */
+    s_temp_hidden = 0;
     if (n > s_tgrp_capacity) {
         temp_grp_t *grown = uk_realloc(s_tgrp, (size_t)n * sizeof *grown);
-        if (!grown) return false;
-        memset(grown + s_tgrp_capacity, 0, (n - s_tgrp_capacity) * sizeof *grown);
-        s_tgrp = grown;
-        s_tgrp_capacity = n;
+        if (grown) {
+            memset(grown + s_tgrp_capacity, 0, (n - s_tgrp_capacity) * sizeof *grown);
+            s_tgrp = grown;
+            s_tgrp_capacity = n;
+        }
+        /* 审计 B23：扩容失败不再整页清零——用旧容量继续分组，装不下的设备计数上页脚。 */
     }
     s_tgrp_n = 0;
-    for (int i = 0; i < n; ) {
+    int i = 0;
+    while (i < n && s_tgrp_n < s_tgrp_capacity) {
         temp_grp_t *g = &s_tgrp[s_tgrp_n];
         g->dev   = st->temps[i].dev[0] ? st->temps[i].dev : st->temps[i].ch;
         g->first = i;
@@ -4135,6 +4282,14 @@ static bool temp_groups(void)
         s_tgrp_n++;
         i = j;
     }
+    if (i < n) {                    /* 容量装不下的通道：按设备计数（清单已排序，同设备相邻） */
+        const char *prev = NULL;
+        for (; i < n; i++) {
+            const char *d = st->temps[i].dev[0] ? st->temps[i].dev : st->temps[i].ch;
+            if (!prev || strcmp(d, prev) != 0) s_temp_hidden++;
+            prev = d;
+        }
+    }
     for (int a = 0; a < s_tgrp_n; a++) {
         const fnos_temp_t *ta = &st->temps[s_tgrp[a].first];
         const char *dna = ta->dn[0] ? ta->dn : ta->dev;
@@ -4149,9 +4304,10 @@ static bool temp_groups(void)
         size_t size = strlen(dna) + strlen(suffix) + sizeof " · ";
         s_tgrp[a].name = uk_alloc(size);
         if (!s_tgrp[a].name) {
-            for (int k = 0; k < s_tgrp_n; k++) { lv_free(s_tgrp[k].name); s_tgrp[k].name = NULL; }
-            s_tgrp_n = 0;
-            return false;
+            /* 审计 B23：建到一半没内存——保留已建组，没上屏的设备数进页脚提示。 */
+            for (int k = a; k < s_tgrp_n; k++) s_temp_hidden++;
+            s_tgrp_n = a;
+            break;
         }
         snprintf(s_tgrp[a].name, size, "%s%s%s", dna, suffix[0] ? " · " : "", suffix);
         s_tgrp[a].dup = (same > 1);
@@ -4161,6 +4317,8 @@ static bool temp_groups(void)
         s_tgrp[a].inline_ch = (s_tgrp[a].count == 1 && same == 1 && ta->ch[0]) ? 1 : 0;
 
     }
+    s_tgrp_seq = st->source_seq;
+    s_tgrp_ts = st->source_ts_ms;
     return true;
 }
 
@@ -4388,7 +4546,7 @@ typedef struct { uint64_t shape; bool ready; } inventory_layout_cache_t;
 static inventory_layout_cache_t s_storage_layout, s_system_layout, s_network_pool_layout;
 
 /* 网口行壳：page2 从未显示过时它的 flex 尺寸还是 0，先在离屏布局里解一次，
-   之后隐藏页也能结算行几何。创建与列宽结算放进空闲 tick，入页只改文本。 */
+   之后隐藏页也能结算行几何。创建与几何收口放进空闲 tick，入页只改文本。 */
 static bool s_net_geom_warm;
 #ifdef CONFIG_FNOS_UI_PERF_BENCH
 static uint32_t s_motion_seq0;
@@ -4397,7 +4555,9 @@ static uint32_t s_motion_recv0;
 static bool s_net_ready;               /* 壳齐、几何已结算 */
 static bool s_net_layout_pending;       /* 池已挂回卡片，还差一次 page2 结算 */
 static int32_t s_net_unbound = -1;      /* 已建壳、还没绑文本的行；建和量分两个 tick 做 */
-static int32_t s_net_col_w;            /* 池内容宽解出的单列宽 */
+static int32_t s_net_cols;             /* 预建按实际行数预测的列数 */
+static int32_t s_net_col_w;            /* 预建行宽；空池算出的列宽只是上界 */
+static bool s_net_reflow;              /* 预测列数变过，settle 前用共享池布局收口 */
 static lv_obj_t *s_net_stage;          /* 预建母体：不激活的 screen，布局只算这棵子树 */
 static lv_obj_t *s_net_staged;         /* 母体上的新池；挂回成功才替换正式池 */
 static lv_obj_t *s_net_home;           /* 池的正式父对象（网口卡片 body） */
@@ -4458,34 +4618,8 @@ static uint64_t inventory_shape(lv_obj_t *container, lv_obj_t **cards,
     return shape;
 }
 
-/* Reuse resolved row geometry; changed wrapping or topology must still reflow. */
-/* 池挂回卡片后还差这一下：整页布局一次，再按真实几何写 shape 缓存。
-   放到单独的空闲 tick，避免和建行/挂回叠成超一帧的 tick。 */
-static void network_layout_pending_finish(void)
-{
-    if (!s_net_layout_pending || !s_ui.net_pool) return;
+/* 每次缓存 shape 时顺手记下关键几何，用于指出本轮为什么重排。只在台架里编。 */
 #ifdef CONFIG_FNOS_UI_PERF_BENCH
-    int64_t t0 = esp_timer_get_time();
-#endif
-    /* 行宽/行高在母体上已按正式池的列宽量好，这里只差一次整页布局把池摆回卡片里的位置；
-       再来一次 uk_pool_relayout 要 61ms，没有必要。 */
-    lv_obj_update_layout(s_ui.page[2]);
-    uk_viewport_snap(s_ui.net_pool, UK_ITEM_GAP);
-    int64_t t1 = esp_timer_get_time();
-    lv_obj_t *cards[] = {s_ui.net_card}, *pools[] = {s_ui.net_pool};
-    const int counts[] = {s_ui.net_made};
-    s_network_pool_layout.shape = inventory_shape(s_ui.net_pool, cards, pools, counts, 1);
-    s_network_pool_layout.ready = true;
-    s_net_ready = true;
-    s_net_layout_pending = false;
-#ifdef CONFIG_FNOS_UI_PERF_BENCH
-    ESP_LOGI(TAG, "netprep layout rows=%d snap=%u cache=%u us=%u", s_ui.net_made,
-             (unsigned)(t1 - t0), (unsigned)(esp_timer_get_time() - t1),
-             (unsigned)(esp_timer_get_time() - t0));
-#endif
-}
-
-/* 每次缓存 shape 时顺手记下关键几何，用于指出本轮为什么重排。 */
 typedef struct { int32_t pool_w, card_w, counts, pad_row, row0_h, part_h; } net_shape_dbg_t;
 static net_shape_dbg_t s_net_shape_dbg;
 
@@ -4517,6 +4651,79 @@ static uint32_t net_shape_dbg_diff(const net_shape_dbg_t *a, const net_shape_dbg
     if (a->part_h != b->part_h) m |= 32u;
     return m;
 }
+#endif
+
+/* 预建行宽：池宽按预测列数分；空池的 uk_pool_width_cols 只按宽度算列，
+   这里用实际要建的行数封顶，单口才会拿整行宽。 */
+static void network_predicted_geometry(lv_obj_t *pool, int32_t want,
+                                       int32_t *out_cols, int32_t *out_row_w)
+{
+    int32_t cols = uk_pool_width_cols(pool);
+    if (cols < 1) cols = 1;
+    if (want > 0 && cols > want) cols = want;
+    int32_t w = lv_obj_get_content_width(pool);
+    int32_t gap = lv_obj_get_style_pad_column(pool, 0);
+    int32_t rw = (w > 0) ? (w - gap * (cols - 1)) / cols : 0;
+    if (rw < 1) rw = w;
+    *out_cols = cols;
+    *out_row_w = rw;
+}
+
+/* 行几何是否已经等于当前行数该有的样子；只有不满足才值得动共享池布局。 */
+static bool network_rows_fit(lv_obj_t *pool, int32_t *out_cols)
+{
+    int32_t n = (int32_t)lv_obj_get_child_count(pool);
+    *out_cols = 0;
+    if (n < 1) return true;
+    int32_t cols = 0, rw = 0;
+    network_predicted_geometry(pool, n, &cols, &rw);
+    if (rw < 1) return false;   /* 池宽/行宽还没解出来：交给共享池布局 */
+    int32_t h0 = lv_obj_get_height(lv_obj_get_child(pool, 0));
+    if (h0 < 1) return false;   /* 还没解出行高：交给共享池布局量一次 */
+    for (int32_t i = 0; i < n; i++) {
+        lv_obj_t *row = lv_obj_get_child(pool, i);
+        if (lv_obj_get_width(row) != rw || lv_obj_get_height(row) != h0)
+            return false;
+    }
+    *out_cols = cols;
+    return true;
+}
+
+/* 池挂回卡片后还差这一下：整页布局一次，再按真实几何写 shape 缓存。
+   放到单独的空闲 tick，避免和建行/挂回叠成超一帧的 tick。 */
+static void network_layout_pending_finish(void)
+{
+    if (!s_net_layout_pending || !s_ui.net_pool) return;
+#ifdef CONFIG_FNOS_UI_PERF_BENCH
+    int64_t t0 = esp_timer_get_time();
+#endif
+    /* 行宽/行高在母体上未必按最终行数收过口（中途入页、长名换行都会变）；
+       几何已经对上就只同步列状态，否则才走一次共享池布局。 */
+    lv_obj_update_layout(s_ui.page[2]);
+    int32_t cols = 0;
+    if (!network_rows_fit(s_ui.net_pool, &cols)) {
+        uk_pool_relayout(s_ui.net_pool, UK_ENTITY_MIN_WIDTH, false, NULL);
+        lv_obj_update_layout(s_ui.net_pool);
+    } else if (cols > 0) {
+        uk_pool_note_cols(s_ui.net_pool, cols);
+    }
+    uk_viewport_snap(s_ui.net_pool, UK_ITEM_GAP);
+#ifdef CONFIG_FNOS_UI_PERF_BENCH
+    int64_t t1 = esp_timer_get_time();
+#endif
+    lv_obj_t *cards[] = {s_ui.net_card}, *pools[] = {s_ui.net_pool};
+    const int counts[] = {s_ui.net_made};
+    s_network_pool_layout.shape = inventory_shape(s_ui.net_pool, cards, pools, counts, 1);
+    s_network_pool_layout.ready = true;
+    s_net_ready = true;
+    s_net_layout_pending = false;
+#ifdef CONFIG_FNOS_UI_PERF_BENCH
+    net_shape_dbg_read(&s_net_shape_dbg);   /* 缓存与基线同一次刷新 */
+    ESP_LOGI(TAG, "netprep layout rows=%d snap=%u cache=%u us=%u", s_ui.net_made,
+             (unsigned)(t1 - t0), (unsigned)(esp_timer_get_time() - t1),
+             (unsigned)(esp_timer_get_time() - t0));
+#endif
+}
 
 static void network_pool_layout(void)
 {
@@ -4546,18 +4753,24 @@ static void network_pool_layout(void)
     lv_obj_t *cards[] = {s_ui.net_card}, *pools[] = {s_ui.net_pool};
     const int counts[] = {s_ui.net_made};
     uint64_t shape = inventory_shape(s_ui.net_pool, cards, pools, counts, 1);
+#ifdef CONFIG_FNOS_UI_PERF_BENCH
     bool relayout = false;
+#endif
     if (!s_network_pool_layout.ready || s_network_pool_layout.shape != shape) {
+#ifdef CONFIG_FNOS_UI_PERF_BENCH
         net_shape_dbg_t now, prev = s_net_shape_dbg;
         net_shape_dbg_read(&now);
         if (s_network_pool_layout.ready)
             fnos_perf_note_shape_mismatch(net_shape_dbg_diff(&prev, &now));
+#endif
         uk_pool_relayout(s_ui.net_pool, UK_ENTITY_MIN_WIDTH, false, NULL);
         lv_obj_update_layout(s_ui.net_pool);
         s_network_pool_layout.shape = inventory_shape(s_ui.net_pool, cards, pools, counts, 1);
         s_network_pool_layout.ready = uk_pool_cols(s_ui.net_pool) > 0;
+#ifdef CONFIG_FNOS_UI_PERF_BENCH
         net_shape_dbg_read(&s_net_shape_dbg);
         relayout = true;
+#endif
     }
 #ifdef CONFIG_FNOS_UI_PERF_BENCH
     fnos_perf_note_layout(0, (uint32_t)(esp_timer_get_time() - t0), relayout);
@@ -4588,6 +4801,7 @@ static void network_prep_settle(void)
     lv_obj_set_parent(staged, s_net_home);
     if (lv_obj_get_parent(staged) == s_net_home) {
         lv_obj_move_to_index(staged, idx);          /* 保持卡片 body 里的原顺序 */
+        lv_obj_set_width(staged, LV_PCT(100));
         lv_obj_set_flex_grow(staged, 0);
         lv_obj_set_height(staged, LV_SIZE_CONTENT);
         s_ui.net_pool = staged;                    /* 登记表已经指向新池里的行 */
@@ -4900,6 +5114,232 @@ static bool overview_live(const fnos_status_t *st, const char *module)
     return st->online && (!state || !strcmp(state, "ok"));
 }
 
+enum { READOUT_FRAME_MS = 32 };
+typedef struct {
+    int64_t last_ms, seq;
+    uint32_t started, span;
+    float value, origin, target;
+    bool reduced, moving;
+} readout_motion_t;
+
+static readout_motion_t s_cpu_readout, s_rx_readout, s_tx_readout;
+typedef struct { readout_motion_t read, write; } disk_rate_pair_t;
+static disk_rate_pair_t *s_disk_motion;
+static int s_disk_motion_count;
+static unsigned s_rx_scale, s_tx_scale, s_sum_scale;
+static int32_t s_net_peak[2]; /* Raw history, refreshed with the network chart. */
+
+static void readout_advance(readout_motion_t *w, uint32_t now)
+{
+    if (!w->last_ms) return;
+    uint32_t elapsed = now - w->started;
+    w->moving = !w->reduced && elapsed < w->span && w->origin != w->target;
+    if (!w->moving) {
+        w->value = w->origin = w->target;
+        return;
+    }
+    w->value = (float)(w->origin + ((double)w->target - w->origin) * elapsed / w->span);
+}
+
+/* True when no part of the preceding display trajectory may be reused. */
+static bool readout_sample(readout_motion_t *w, float raw, float mean, bool live, unsigned cadence_ms,
+                           uint32_t now, int64_t ms, int64_t seq)
+{
+    if (!live || ms <= 0 || !isfinite(mean)) {
+        w->last_ms = 0;
+        w->value = raw;
+        w->moving = false;
+        return true;
+    }
+    w->reduced = UK_NUMBER_REDUCED || !UK_NUMBER_MS || uk_motion_reduced();
+    const int64_t dt = ms - w->last_ms;
+    bool reset = !w->last_ms || dt < 0 || seq < w->seq || !cadence_ms;
+    if (reset) {
+        w->target = mean;
+        w->span = 0;
+    } else if (dt > 0 && (!seq || seq != w->seq)) {
+        if (mean != w->target) {
+            readout_advance(w, now);
+            unsigned poll = fnos_ui_refresh_period_ms();
+            unsigned cadence = LV_MIN(cadence_ms, FNOS_READOUT_WINDOW_MS);
+            uint32_t span = LV_MIN(FNOS_READOUT_WINDOW_MS, cadence + poll);
+            double step = (double)mean - w->target, remaining = (double)mean - w->value;
+            if (step * remaining > 0) {
+                /* A missed frame can finish the old segment; keep the measured source slope. */
+                double travel = remaining / step * (double)dt;
+                span = (uint32_t)LV_CLAMP((double)READOUT_FRAME_MS, travel,
+                                          (double)FNOS_READOUT_WINDOW_MS);
+            }
+            w->origin = w->value;
+            w->target = mean;
+            w->started = now;
+            w->span = span;
+        }
+    } else {
+        readout_advance(w, now);
+        return false;
+    }
+    w->last_ms = ms;
+    w->seq = seq;
+    readout_advance(w, now);
+    return reset;
+}
+
+static void disk_motion_sync(int count)
+{
+    if (count > s_disk_motion_count) {
+        disk_rate_pair_t *grown = uk_realloc(s_disk_motion, (size_t)count * sizeof *grown);
+        if (grown) {
+            s_disk_motion = grown;
+            memset(grown + s_disk_motion_count, 0, (size_t)(count - s_disk_motion_count) * sizeof *grown);
+        } else count = 0; /* uk_realloc raises the UI memory warning; show raw rates until retry. */
+    }
+    if (!count) { lv_free(s_disk_motion); s_disk_motion = NULL; }
+    s_disk_motion_count = count;
+}
+
+static void disk_rates_text(char *buf, size_t n, float rd, float wr)
+{
+    char read[32], write[32];
+    snprintf(buf, n, "↓ %s  ↑ %s", fmt_rate(read, sizeof read, rd), fmt_rate(write, sizeof write, wr));
+}
+
+static bool disk_rates_moving(void)
+{
+    if (s_page != 1 || !s_disk_motion) return false;
+    for (int i = 0; i < s_disk_motion_count; i++)
+        if (s_disk_motion[i].read.moving || s_disk_motion[i].write.moving) return true;
+    return false;
+}
+
+static void disk_rates_frame(uint32_t now)
+{
+    if (s_page != 1 || !s_ui.disk_row || !s_disk_motion) return;
+    for (int i = 0; i < s_disk_motion_count; i++) {
+        uk_row_t *row = s_ui.disk_row[i];
+        disk_rate_pair_t *motion = &s_disk_motion[i];
+        if (!row || (!motion->read.moving && !motion->write.moving)) continue;
+        char value[80];
+        readout_advance(&motion->read, now);
+        readout_advance(&motion->write, now);
+        disk_rates_text(value, sizeof value, motion->read.value, motion->write.value);
+        uk_number_set_text(row->val, value, false);
+    }
+}
+
+typedef struct { double value; uint32_t tick; bool capped; double band; } slew_display_t;
+static slew_display_t s_cpu_display;
+static slew_display_t s_rx_display = { .capped = true, .band = 10 };
+static slew_display_t s_tx_display = { .capped = true, .band = 10 };
+
+/* Limit only the shown value; the five-second window and its trajectory stay intact. */
+static void slew_display(slew_display_t *display, readout_motion_t *input, uint32_t now, bool reset)
+{
+    double goal = input->value;
+    if (reset || input->reduced || !input->last_ms || !isfinite(display->value)) {
+        display->value = goal;
+        if (display->capped) display->band = 10;
+    } else {
+        double rate = 0.6; /* CPU percentage points per second */
+        if (display->capped) {
+            double magnitude = fmax(goal, display->value); /* KB/s before unit formatting */
+            while (magnitude >= 10 * display->band) display->band *= 10;
+            while (display->band > 10 && magnitude < 0.9 * display->band) display->band /= 10;
+            rate = 0.12 * display->band;
+        }
+        double step = rate * (uint32_t)(now - display->tick) / 1000.0;
+        display->value = fmax(display->value - step, fmin(display->value + step, goal));
+        input->moving |= display->value != goal;
+    }
+    display->tick = now;
+}
+
+static void readout_units(void)
+{
+    s_rx_scale=rate_scale(s_rx_display.value,s_rx_scale);
+    s_tx_scale=rate_scale(s_tx_display.value,s_tx_scale);
+    s_sum_scale=rate_scale(s_rx_display.value+s_tx_display.value,s_sum_scale);
+}
+
+static void read_ui_snapshot(void)
+{
+    fnos_data_get(&s_st);
+    uint32_t now = lv_tick_get();
+    bool cpu_live = s_st.ever_ok && overview_live(&s_st, "cpu");
+    bool net_live = s_st.ever_ok && overview_live(&s_st, "net");
+    const int64_t sample_ms = s_st.source_ts_ms > 0 ? s_st.source_ts_ms : s_st.recv_ms;
+    const int64_t sample_seq = s_st.source_seq;
+    bool reset_cpu = readout_sample(&s_cpu_readout, s_st.cpu.pct, s_st.readout.cpu, cpu_live, s_st.readout.interval_ms, now, sample_ms, sample_seq);
+    bool reset_rx = readout_sample(&s_rx_readout, s_st.net.rx_kbs, s_st.readout.rx, net_live, s_st.readout.interval_ms, now, sample_ms, sample_seq);
+    bool reset_tx = readout_sample(&s_tx_readout, s_st.net.tx_kbs, s_st.readout.tx, net_live, s_st.readout.interval_ms, now, sample_ms, sample_seq);
+    slew_display(&s_cpu_display, &s_cpu_readout, now, reset_cpu);
+    slew_display(&s_rx_display, &s_rx_readout, now, reset_rx);
+    slew_display(&s_tx_display, &s_tx_readout, now, reset_tx);
+    readout_units();
+}
+
+static void present_cpu(bool readable)
+{
+    overview_resource_t *r = &s_ui.overview_resource[0];
+    float pct = s_cpu_display.value;
+    char value[24];
+    snprintf(value, sizeof value, "%.1f", pct);
+    uk_number_set_reading(r->value, r->unit, readable ? value : "--", readable ? "%" : "", false);
+    uk_meter_set(r->gauge, readable ? lroundf(fminf(100, fmaxf(0, pct)) * UK_METER_SCALE) : 0, false);
+}
+
+static void present_rates(int page, bool readable)
+{
+    const float rates[] = {s_tx_display.value, s_rx_display.value, s_tx_display.value + s_rx_display.value};
+    const unsigned scales[] = {s_tx_scale, s_rx_scale, s_sum_scale};
+    for (unsigned i = 0; i < (page == 0 ? 2U : 3U); i++) {
+        char buf[32];
+        fmt_readout_rate(buf, sizeof buf, rates[i], scales[i]);
+        lv_obj_t *value, *unit;
+        if (page == 0) {
+            value = s_ui.overview_rate[1-i]; unit = s_ui.overview_unit[1-i];
+        } else {
+            if (i < 2) {
+                char peak[32];
+                set_txt(i ? s_ui.tr_rx_lbl : s_ui.tr_tx_lbl, "%s · 峰 %s", readable ? buf : "--",
+                        fmt_rate(peak, sizeof peak, s_net_peak[i]));
+            }
+            uk_kpi_t *k = s_ui.kpi2[i];
+            if (!k) continue;
+            value = k->val; unit = k->unit;
+        }
+        const char *v, *u;
+        rate_split(buf, &v, &u);
+        uk_number_set_reading(value, unit, readable ? v : "--", readable ? u : "", false);
+    }
+}
+
+static bool readout_moving(void)
+{
+    return ((s_page == 0 && s_cpu_readout.moving) ||
+            ((s_page == 0 || s_page == 2) && (s_rx_readout.moving || s_tx_readout.moving)) ||
+            disk_rates_moving()) &&
+           !motion_busy() && !s_diagnostics && !s_wifi_open && !s_pair_open;
+}
+
+static void readout_frame(uint32_t now)
+{
+    if (s_page == 0 && s_cpu_readout.moving) {
+        readout_advance(&s_cpu_readout, now);
+        slew_display(&s_cpu_display, &s_cpu_readout, now, false);
+        present_cpu(true);
+    }
+    if ((s_page == 0 || s_page == 2) && (s_rx_readout.moving || s_tx_readout.moving)) {
+        readout_advance(&s_rx_readout, now);
+        slew_display(&s_rx_display, &s_rx_readout, now, false);
+        readout_advance(&s_tx_readout, now);
+        slew_display(&s_tx_display, &s_tx_readout, now, false);
+        readout_units();
+        present_rates(s_page, true);
+    }
+    disk_rates_frame(now);
+}
+
 typedef struct {
     const fnos_temp_t *sensor; /* Borrowed from this refresh's snapshot. */
     float c;
@@ -5038,8 +5478,12 @@ static void overview_refresh(const fnos_status_t *st)
         bool readable = overview_readable(st, modules[i]);
         bool live = readable && overview_live(st, modules[i]);
         float pct = i == 0 ? st->cpu.pct : st->mem.pct;
-        (live ? set_num : set_txt)(r->value, readable ? "%.0f" : "--", pct);
-        set_txt(r->unit, "%s", readable ? "%" : "");
+        if (i == 0) present_cpu(readable);
+        else {
+            if (readable) snprintf(b,sizeof b,"%.1f",pct);
+            uk_number_set_reading(r->value,r->unit,readable ? b : "--",readable ? "%" : "",live);
+            uk_meter_set(r->gauge, readable ? (int32_t)lroundf(fminf(100, fmaxf(0, pct)) * UK_METER_SCALE) : 0, live);
+        }
         if (!readable) (live ? set_num : set_txt)(r->meta, "%s", st->ever_ok && state ? mod_status_cn(state) : "等待数据");
         else if (i == 0) (live ? set_num : set_txt)(r->meta, "%d 核 · 负载 %.2f · 队列 %d", st->cpu.cores, st->cpu.load1, st->cpu.runq);
         else (live ? set_num : set_txt)(r->meta, "可用 %.1f / %.1f GB · 交换 %.1f GB", st->mem.avail_mb / 1024.f, st->mem.total_mb / 1024.f, st->mem.swap_used_mb / 1024.f);
@@ -5049,7 +5493,6 @@ static void overview_refresh(const fnos_status_t *st)
             set_txt(uk_card_note(r->chart_card), "峰 %d%%", (int)chart_peak(r->chart, 0));
         else if (live) set_txt(uk_card_note(r->chart_card), "%s", "");   /* 占位块在正文里说明状态；● 不在生成字库里，会成豆腐块 */
         else set_txt(uk_card_note(r->chart_card), "%s", readable ? "旧历史" : "不可用");
-        uk_meter_set(r->gauge, readable ? (int32_t)lroundf(fminf(100, fmaxf(0, pct)) * UK_METER_SCALE) : 0, live);
         const uint32_t usage_color = live ? uk_pct_color(pct) : UK_OFF;
         overview_style_color(r->gauge, LV_STYLE_ARC_COLOR, uk_c(usage_color), LV_PART_INDICATOR);
         overview_style_color(r->gauge, LV_STYLE_BG_COLOR, uk_c(live ? UK_T1 : UK_OFF), LV_PART_KNOB);
@@ -5091,14 +5534,8 @@ static void overview_refresh(const fnos_status_t *st)
 
     bool net_readable = overview_readable(st, "net");
     bool net_live = net_readable && overview_live(st, "net");
-    double rate_peak = fmax(chart_peak(s_ui.tr_net, 0), chart_peak(s_ui.tr_net, 1));
-    rate_peak = fmax(rate_peak, fmax(st->net.rx_kbs, st->net.tx_kbs));
+    present_rates(0, net_readable);
     for (int i = 0; i < 2; i++) {
-        const char *v, *unit;
-        snprintf(b, sizeof b, "%s", fmt_rate_window(c1, sizeof c1, i == 0 ? st->net.rx_kbs : st->net.tx_kbs, rate_peak));
-        rate_split(b, &v, &unit);
-        uk_number_set_reading(s_ui.overview_rate[i], s_ui.overview_unit[i],
-                              net_readable ? v : "--", net_readable ? unit : "", net_live);
         overview_style_color(s_ui.overview_rate[i], LV_STYLE_TEXT_COLOR, uk_c(net_live ? UK_T1 : UK_T3), 0);
     }
     if (!net_readable) {
@@ -5288,7 +5725,12 @@ static void inventory_notice(void)
     bool failed = uk_alloc_failed() || missing_kpi;
     show(lv_obj_get_parent(lv_obj_get_parent(s_ui.foot_txt)), failed);
     if (!failed) return;
-    lv_label_set_text_static(s_ui.foot_txt, "界面内存不足 · 部分设备尚未显示");
+    if (s_temp_hidden > 0) {
+        char nb[96];   /* 审计 B23：温度设备被裁时给出具体台数 */
+        snprintf(nb, sizeof nb, "界面内存不足 · %d 台温度设备未显示", s_temp_hidden);
+        lv_label_set_text(s_ui.foot_txt, nb);
+    } else
+        lv_label_set_text_static(s_ui.foot_txt, "界面内存不足 · 部分设备尚未显示");
     lv_obj_set_style_text_color(s_ui.foot_txt, uk_c(UK_WARN), 0);
     lv_obj_set_style_bg_color(s_ui.foot_dot, uk_c(UK_WARN), 0);
 }
@@ -5708,6 +6150,11 @@ static void refresh_body(int page, const fnos_status_t *st, const health_summary
     int ndisk = overview_readable(st, "disks") ? st->ndisks : 0;
     const bool disks_live = overview_live(st, "disks");
     ndisk = rows_sync(&s_ui.disk_row, &s_ui.disk_made, ndisk, s_ui.disk_pool, true, false);
+    disk_motion_sync(ndisk);
+    const uint32_t disk_now = lv_tick_get();
+    const unsigned disk_cadence = st->readout.interval_ms;
+    const int64_t disk_ms = st->source_ts_ms > 0 ? st->source_ts_ms : st->recv_ms;
+    const int64_t disk_seq = st->source_seq;
     for (int i = 0; i < ndisk; i++) {
         uk_row_t *row = s_ui.disk_row[i];
         if (!row) continue;
@@ -5739,16 +6186,25 @@ static void refresh_body(int page, const fnos_status_t *st, const health_summary
             lv_obj_set_style_text_font(row->val, UK_FONT_CJK_16, 0);
         /* 行里只放速率：卡头的 "· 旧值" 与圆点已经说明新鲜度，再带 5 个字前缀会把
            设备名挤出第一行（nvme0n1 只剩 "nv"）。 */
-        if (!strcmp(d->smart,"failed")) set_txt(row->val, "SMART 异常");
-        else set_txt(row->val, "↓ %s  ↑ %s",
-                fmt_rate(c1,sizeof c1,d->rd_kbs), fmt_rate(c2,sizeof c2,d->wr_kbs));
+        const bool failed = !strcmp(d->smart, "failed");
+        float rd = d->rd_kbs, wr = d->wr_kbs;
+        if (i < s_disk_motion_count) {
+            disk_rate_pair_t *m = &s_disk_motion[i];
+            if (!d->dev || !d->dev[0] || strcmp(lv_label_get_text(row->name1), d->dev))
+                m->read.last_ms = m->write.last_ms = 0;
+            readout_sample(&m->read, rd, rd, disks_live && !failed && rd >= 0, disk_cadence, disk_now, disk_ms, disk_seq);
+            readout_sample(&m->write, wr, wr, disks_live && !failed && wr >= 0, disk_cadence, disk_now, disk_ms, disk_seq);
+            rd = m->read.value; wr = m->write.value;
+        }
+        char value[80];
+        disk_rates_text(value, sizeof value, rd, wr);
+        uk_row_set(row, d->dev, lv_label_get_text(row->name2), failed ? "SMART 异常" : value,
+                   NULL, -1, smart_led, false);
         if (!local_color_is(row->val, LV_STYLE_TEXT_COLOR,
                             uk_c(!overview_live(st,"disks") ? UK_T3 :
                                  !strcmp(d->smart,"failed") ? UK_DANGER : UK_T1)))
             lv_obj_set_style_text_color(row->val, uk_c(!overview_live(st,"disks") ? UK_T3 :
                     !strcmp(d->smart,"failed") ? UK_DANGER : UK_T1), 0);
-        uk_row_set(row, d->dev, lv_label_get_text(row->name2), lv_label_get_text(row->val),
-                   NULL, -1, smart_led, true);
         show(row->name2, false); /* Full diagnostics remain available to details. */
     }
     p1_disk = (uint32_t)esp_timer_get_time() - p1_t0;
@@ -5763,27 +6219,13 @@ static void refresh_body(int page, const fnos_status_t *st, const health_summary
     {
         char nb[32], sb[64];
         const char *v, *u;
-        double rate_peak = fmax(chart_peak(s_ui.tr_net, 0), chart_peak(s_ui.tr_net, 1));
-        rate_peak = fmax(rate_peak, fmax(st->net.rx_kbs, st->net.tx_kbs));
-
-        snprintf(nb, sizeof nb, "%s", fmt_rate_window(b, sizeof b, st->net.tx_kbs, rate_peak));
-        rate_split(nb, &v, &u);
-        snprintf(sb, sizeof sb, "累计 %s", fmt_cap(c1, sizeof c1, st->net.tx_total_gb));
-        uk_kpi_set(s_ui.kpi2[0], net_readable ? v : "--", net_readable ? u : "", sb, -1, net_live);
-
-        snprintf(nb, sizeof nb, "%s", fmt_rate_window(b, sizeof b, st->net.rx_kbs, rate_peak));
-        rate_split(nb, &v, &u);
-        snprintf(sb, sizeof sb, "累计 %s", fmt_cap(c1, sizeof c1, st->net.rx_total_gb));
-        uk_kpi_set(s_ui.kpi2[1], net_readable ? v : "--", net_readable ? u : "", sb, -1, net_live);
-
-        snprintf(nb, sizeof nb, "%s", fmt_rate_window(b, sizeof b, st->net.rx_kbs + st->net.tx_kbs, rate_peak));
-        rate_split(nb, &v, &u);
-        uk_kpi_set(s_ui.kpi2[2], net_readable ? v : "--", net_readable ? u : "",
-                   st->net.ifname[0] ? st->net.ifname : "—", -1, net_live);
-
         for (int i = 0; i < 3; i++) {
             uk_kpi_t *k = s_ui.kpi2[i];
             if (!k) continue;
+            if (i == 2) set_txt(k->sub, "%s", st->net.ifname[0] ? st->net.ifname : "—");
+            else (net_live ? set_num : set_txt)(k->sub, "累计 %s",
+                    fmt_cap(c1, sizeof c1, i == 0 ? st->net.tx_total_gb : st->net.rx_total_gb));
+            show(k->bar, false);
             lv_obj_set_style_text_color(k->val, uk_c(net_live ? UK_T1 : UK_T3), 0);
         }
 
@@ -5805,10 +6247,9 @@ static void refresh_body(int page, const fnos_status_t *st, const health_summary
                                          st->net.rx_kbs, st->net.tx_kbs, 20);
         uk_trend_set_range(s_ui.tr_net, 0, ymax);
         chart_range_note(s_ui.tr_net);
-        (net_live ? set_num : set_txt)(s_ui.tr_tx_lbl, "%s · 峰 %s",
-                net_readable ? fmt_rate(c1, sizeof c1, st->net.tx_kbs) : "--", fmt_rate(c2, sizeof c2, peak_tx));
-        (net_live ? set_num : set_txt)(s_ui.tr_rx_lbl, "%s · 峰 %s",
-                net_readable ? fmt_rate(c1, sizeof c1, st->net.rx_kbs) : "--", fmt_rate(c2, sizeof c2, peak_rx));
+        s_net_peak[0] = peak_tx;
+        s_net_peak[1] = peak_rx;
+        present_rates(2, net_readable);
     }
 
     /* Older collectors supply one selected interface. New frames supply all
@@ -5978,7 +6419,10 @@ static void refresh_body(int page, const fnos_status_t *st, const health_summary
             memset(grown + s_ui.temp_blk_capacity, 0, (nblk - s_ui.temp_blk_capacity) * sizeof *grown);
             s_ui.temp_blk = grown;
             s_ui.temp_blk_capacity = nblk;
-        } else nblk = LV_MIN(nblk, s_ui.temp_blk_made);
+        } else {
+            s_temp_hidden += nblk - LV_MIN(nblk, s_ui.temp_blk_made);   /* 审计 B23 */
+            nblk = LV_MIN(nblk, s_ui.temp_blk_made);
+        }
     }
     for (int i = s_ui.temp_blk_made; i < nblk; i++) temp_blk_build(i);
     /* 设备数变少时**销毁**多余的块（不是隐藏）：池重排会把池里的条目重新显示出来，
@@ -6265,6 +6709,111 @@ static void nav_badge_sync(const fnos_status_t *st)
     } else show(s_ui.nav_badge_box, false);
 }
 
+/* Capture the selected overview reading from the same partial RGB565 buffers sent to the LCD. */
+enum { NUMBER_SHOT_FRAMES=96 };
+static struct {
+    lv_area_t box;
+    uint32_t start, count, limit, height;
+    uint32_t time[NUMBER_SHOT_FRAMES];
+    float target[NUMBER_SHOT_FRAMES];
+    fnos_shot_t kind;
+    bool active, dirty;
+} number_shot;
+
+static void number_shot_flush(lv_event_t *e)
+{
+    lv_display_t *display=lv_event_get_target(e);
+    const lv_area_t *area=lv_event_get_param(e);
+    const lv_area_t *b=&number_shot.box;
+    const lv_draw_buf_t *buf=lv_display_get_buf_active(display);
+    if (number_shot.count>=number_shot.limit) return;
+    size_t frame_size=2U*s_shot_w*number_shot.height;
+    uint8_t *dst=s_shot_px+frame_size*number_shot.count;
+    int x1=LV_MAX(0,area->x1-b->x1), y1=LV_MAX(0,area->y1-b->y1);
+    int x2=LV_MIN(2*s_shot_w-1,area->x2-b->x1);
+    int y2=LV_MIN(2*(int)number_shot.height-1,area->y2-b->y1);
+    for (int y=(y1+1)&~1;y<=y2;y+=2) {
+        const uint8_t *row=buf->data+(b->y1+y-area->y1)*buf->header.stride;
+        for (int x=(x1+1)&~1;x<=x2;x+=2) {
+            memcpy(dst+(y/2*s_shot_w+x/2)*2,row+(b->x1+x-area->x1)*2,2);
+            number_shot.dirty=true;
+        }
+    }
+    if (!lv_display_flush_is_last(display) || !number_shot.dirty) return;
+    uint32_t elapsed = lv_tick_elaps(number_shot.start);
+    if (number_shot.kind != FNOS_SHOT_TREND && number_shot.count &&
+        elapsed - number_shot.time[number_shot.count-1] < 500 &&
+        !memcmp(dst, dst-frame_size, frame_size)) {
+        number_shot.dirty = false;
+        return;
+    }
+    unsigned i=number_shot.count++;
+    number_shot.time[i]=elapsed;
+    number_shot.target[i]=(number_shot.kind==FNOS_SHOT_CPU || number_shot.kind==FNOS_SHOT_TREND) ? s_st.cpu.pct :
+                          number_shot.kind==FNOS_SHOT_RX ? s_st.net.rx_kbs : s_st.net.tx_kbs;
+    number_shot.dirty=false;
+    if (number_shot.count<number_shot.limit) memcpy(dst+frame_size,dst,frame_size);
+}
+
+static void number_shot_tick(int request)
+{
+    lv_display_t *display=lv_display_get_default();
+    if (number_shot.active && (number_shot.count>=number_shot.limit ||
+        lv_tick_elaps(number_shot.start)>=(number_shot.kind == FNOS_SHOT_TREND ? 4500U : 12000U) || s_page!=0)) {
+        lv_display_remove_event_cb_with_user_data(display,number_shot_flush,NULL);
+        number_shot.active=false;
+        s_shot_h=number_shot.count*number_shot.height;
+        atomic_store(&s_shot_ok,s_shot_h>0 && s_page==0);
+        atomic_store(&s_shot_done,true);
+    }
+    if (request==FNOS_SHOT_PAGE) {
+        if (number_shot.active) { /* One capture owns the flush buffer; fail this request now. */
+            atomic_store(&s_shot_ok,false);
+            atomic_store(&s_shot_done,true);
+        }
+        return;
+    }
+    if (request<FNOS_SHOT_CPU || request>FNOS_SHOT_TREND) return;
+    if (number_shot.active) {
+        atomic_store(&s_shot_ok,false);
+        atomic_store(&s_shot_done,true);
+        return;
+    }
+    number_shot.kind=request;
+    lv_obj_t *region = request == FNOS_SHOT_TREND ? s_ui.overview_resource[0].chart :
+                       request == FNOS_SHOT_CPU ? s_ui.overview_resource[0].value :
+                       s_ui.overview_rate[request == FNOS_SHOT_TX];
+    number_shot.count=0;
+    if (s_page==0 && region && lv_obj_is_visible(region) &&
+        lv_display_get_render_mode(display)==LV_DISPLAY_RENDER_MODE_PARTIAL &&
+        lv_display_get_color_format(display)==LV_COLOR_FORMAT_RGB565) {
+        lv_obj_get_content_coords(region,&number_shot.box);
+        if (request == FNOS_SHOT_TREND)
+            number_shot.box.x1 = LV_MAX(number_shot.box.x1, number_shot.box.x2 - 127);
+        s_shot_w=lv_area_get_width(&number_shot.box)/2;
+        number_shot.height=lv_area_get_height(&number_shot.box)/2;
+        size_t bytes=2U*s_shot_w*number_shot.height;
+        if (!s_shot_px) s_shot_px=lv_malloc(FNOS_SHOT_W*FNOS_SHOT_H*2);
+        if (s_shot_px && bytes && bytes<=FNOS_SHOT_W*FNOS_SHOT_H*2) {
+            memset(s_shot_px,0,bytes);
+            number_shot.limit=LV_MIN(NUMBER_SHOT_FRAMES,FNOS_SHOT_W*FNOS_SHOT_H*2/bytes);
+            number_shot.start=lv_tick_get();
+            number_shot.dirty=false;
+            number_shot.active=lv_display_add_event_cb(display,number_shot_flush,LV_EVENT_FLUSH_START,NULL)!=NULL;
+            if (number_shot.active) { lv_obj_invalidate(region); return; }
+        }
+    }
+    atomic_store(&s_shot_ok,false);
+    atomic_store(&s_shot_done,true);
+}
+
+void fnos_ui_print_number_shot_times(void)
+{
+    if (!fnos_ui_shot_done()) return;
+    for (unsigned i=0;i<number_shot.count;i++)
+        printf("NUMBER-FRAME %u %u %.3f\n",i,(unsigned)number_shot.time[i],(double)number_shot.target[i]);
+}
+
 static void shot_do(void)
 {
     /* 2x2 盒式降采样而不是抽点：屏幕上的细线/字在抽点下会变成摩尔纹，
@@ -6303,7 +6852,7 @@ static void shot_do(void)
     }
     if (snap) lv_draw_buf_destroy(snap);
     atomic_store_explicit(&s_shot_ok, ok, memory_order_relaxed);
-    atomic_store_explicit(&s_shot_done, true, memory_order_relaxed);
+    atomic_store(&s_shot_done,true);
 }
 
 /* 空闲窗口预建网口行壳：入页时一次建 20 行再整池布局实测 105ms 创建 + 172ms 布局。
@@ -6359,13 +6908,23 @@ static void network_prep(void)
         if (home_w < 1) { lv_obj_delete(s_net_stage); s_net_stage = NULL; return; }
         s_net_staged = uk_pool_create(s_net_stage, UK_ENTITY_MIN_WIDTH);
         if (!s_net_staged) { lv_obj_delete(s_net_stage); s_net_stage = NULL; return; }
+        /* 母体是独立 screen，宽度按整屏解；先按卡片里正式池的宽定住，行宽才和挂回后一致。 */
+        lv_obj_set_width(s_net_staged, lv_obj_get_width(s_ui.net_pool));
         lv_obj_set_style_pad_all(s_net_stage, 0, 0);
         lv_obj_set_size(s_net_stage, home_w, lv_display_get_vertical_resolution(NULL));
         lv_obj_set_flex_grow(s_net_staged, 0);
         lv_obj_set_height(s_net_staged, LV_SIZE_CONTENT);
         uk_pool_stretch(s_net_staged, false);
-        lv_obj_update_layout(s_net_stage);   /* 先把母体/池宽解出来，第一行就能按列宽建 */
-        s_net_col_w = 0;
+        lv_obj_update_layout(s_net_stage);   /* 先把母体/池宽解出来 */
+        s_net_cols = 0;
+        s_net_reflow = false;
+    }
+    if (s_net_stage) {                      /* 行数变了，预测列宽跟着变；壳按新列宽建 */
+        int32_t cols = 0, row_w = 0;
+        network_predicted_geometry(s_ui.net_pool, want, &cols, &row_w);
+        if (s_net_cols > 0 && cols != s_net_cols) s_net_reflow = true;
+        s_net_cols = cols;
+        s_net_col_w = row_w;
     }
     const int before = s_ui.net_made;
     lv_obj_t *pool = s_net_staged ? s_net_staged : s_ui.net_pool;
@@ -6409,21 +6968,21 @@ static void network_prep(void)
     }
     if (before < want) {
         if (rows_sync(&s_ui.net_rows, &s_ui.net_made, before + 1, pool, true, false) > before) {
-            if (s_net_col_w <= 0) {
-                /* 列宽必须按卡片里正式池算：母体池还没结算过列数，按它算会把整行当成一列。 */
-                int32_t cols = uk_pool_cols(s_ui.net_pool);
-                if (cols < 1) cols = uk_pool_width_cols(s_ui.net_pool);
-                if (cols < 1) cols = 1;
-                int32_t pw = lv_obj_get_content_width(s_ui.net_pool);
-                if (pw > 0) s_net_col_w = (pw - UK_ITEM_GAP * (cols - 1)) / cols;
-            }
-            if (s_net_col_w > 0) lv_obj_set_width(s_ui.net_rows[before]->row, s_net_col_w);
+            if (s_net_stage && s_net_col_w > 0)
+                lv_obj_set_width(s_ui.net_rows[before]->row, s_net_col_w);
             s_net_unbound = before;
             s_net_ready = false;
         }
         return;
     }
-    if (s_net_stage) network_prep_settle();   /* 壳齐：整池一次挂回卡片 */
+    if (s_net_stage) {
+        /* 实际列数变过才值得整池收口；典型多口路径这里不动布局。 */
+        if (s_net_reflow) {
+            uk_pool_relayout(s_net_staged, UK_ENTITY_MIN_WIDTH, false, NULL);
+            s_net_reflow = false;
+        }
+        network_prep_settle();   /* 壳齐：整池一次挂回卡片 */
+    }
     else if (!s_net_ready) {                  /* 卡片内增删后：空闲 tick 整池结算 */
         if (s_net_layout_pending) return;      /* 分阶段结算正在走，本 tick 只推进一阶 */
 #ifdef CONFIG_FNOS_UI_PERF_BENCH
@@ -6444,7 +7003,19 @@ static void ui_tick(lv_timer_t *t)
 #ifndef CONFIG_FNOS_UI_REFRESH_MS
 #define CONFIG_FNOS_UI_REFRESH_MS 100
 #endif
+    static uint32_t data_at;
+    static bool have_data_tick;
+    uint32_t now = lv_tick_get();
     unsigned period = fnos_ui_refresh_period_ms();
+    uint32_t age = now - data_at;
+    if (have_data_tick && age < period) {
+        if (readout_moving()) readout_frame(now);
+        unsigned left = period - age;
+        lv_timer_set_period(t, readout_moving() ? LV_MIN(left, READOUT_FRAME_MS) : left);
+        return;
+    }
+    have_data_tick = true;
+    data_at = now;
     lv_timer_set_period(t, period);
     int64_t t_bench = esp_timer_get_time();   /* 台架：这一次 tick 的总耗时（关配置时零成本） */
     uk_alloc_reset();
@@ -6504,7 +7075,7 @@ static void ui_tick(lv_timer_t *t)
        成功时整份覆盖 —— 语义与"先拷一份、再拷回来"完全一致，但少一个
        fnos_status_t 的栈上副本。这个结构有 2 KB 量级，而本函数跑在
        LVGL 任务上（栈 12 KB），UI 任务上每一百字节都值得省。 */
-    fnos_data_get(&s_st);
+    read_ui_snapshot();
     nav_badge_sync(&s_st);
     /* 预建壳排在这里：上一帧的排版在 tick 之间已经落定，此刻只有池子脏；
        放在 refresh()/历史 push 之后会连当前页的排版一起重算。 */
@@ -6570,7 +7141,9 @@ static void ui_tick(lv_timer_t *t)
     fnos_perf_layout_window(0);
 #endif
     /* 串口 'shot' 的落地点：快照必须打在刚刷完的这一帧上（排在 refresh 之后）。 */
-    if (atomic_exchange_explicit(&s_shot_req, false, memory_order_relaxed)) shot_do();
+    int shot=atomic_exchange(&s_shot_req,0);
+    number_shot_tick(shot);
+    if (shot==FNOS_SHOT_PAGE && !number_shot.active) shot_do();
     /* 串口 'temp n' 的落地点。温度块的展开态在真机上只能用手指点，而板上没有触摸
        自动化 —— 这是让"12 路网格"进实机照片的唯一通道（展开判据与 temp_toggle_cb
        一致，别再写第二套）。**必须排在 refresh() 之后**：温度块是 refresh 里建的
@@ -6584,6 +7157,7 @@ static void ui_tick(lv_timer_t *t)
         refresh();
     }
     pair_refresh();
+    if (readout_moving()) lv_timer_set_period(t, LV_MIN(period, READOUT_FRAME_MS));
     pages_warm();
     inventory_notice();
     fnos_perf_note_tick((uint32_t)(esp_timer_get_time() - t_bench), false);
@@ -7000,6 +7574,26 @@ static void motion_paint(void)
 #ifdef CONFIG_FNOS_UI_PERF_BENCH
     int64_t paint_us = esp_timer_get_time();
 #endif
+    lv_obj_t *rail = s_ui.rail;
+    lv_area_t bounds;
+    lv_obj_get_content_coords(rail, &bounds);
+    bool side = lv_obj_get_style_flex_flow(rail, 0) == LV_FLEX_FLOW_COLUMN;
+    lv_area_t a, b;
+    lv_obj_get_coords(s_ui.nav[s_motion.from], &a);
+    lv_obj_get_coords(s_ui.nav[s_motion.to], &b);
+    int32_t span = side ? b.y1-a.y1 : b.x1-a.x1;
+    int32_t center = (side ? a.y1+a.y2 : a.x1+a.x2)/2;
+    center += span * travel / s_motion.width;
+    int32_t stretch = UK_S4 * 4 * travel * (s_motion.width-travel) /
+                      (s_motion.width*s_motion.width);
+    int32_t length = UK_S5 + stretch;
+    lv_obj_set_size(s_ui.nav_tracer, side ? UK_S1/2 : length, side ? length : UK_S1);
+    lv_obj_set_pos(s_ui.nav_tracer,
+        side ? a.x1-bounds.x1 : center-bounds.x1-length/2,
+        side ? center-bounds.y1-length/2 : a.y2-bounds.y1-2*UK_S1);
+    bool tracing = travel > 0 && travel < s_motion.width;
+    show(s_ui.nav_tracer, tracing);
+    show(s_ui.nav_mark[s_page], !tracing && !s_pair_open);
     int32_t previous = s_motion.painted == INT32_MIN ? 0 : s_motion.painted;
     int32_t left = s_motion.direction > 0 ? s_motion.width - travel : 0;
     lv_obj_t *from = s_ui.page[s_motion.from], *to = s_ui.page[s_motion.to];
@@ -7081,12 +7675,10 @@ static void motion_exec(void *unused, int32_t value)
 static void motion_finish(void)
 {
 #ifdef CONFIG_FNOS_UI_PERF_BENCH
-    fnos_perf_note_motion_settle(fnos_ui_page());
-#ifdef CONFIG_FNOS_UI_PERF_BENCH
-    fnos_perf_note_settle_snapshot(s_st.source_seq,
+    /* 快照与落定同一次写入：多 cycle 台架只保留第一个被接受手势的快照。 */
+    fnos_perf_note_motion_settle(fnos_ui_page(), s_st.source_seq,
         s_st.source_seq != s_motion_seq0 || s_st.recv_ms != s_motion_recv0);
 #endif   /* 松手→落定：80ms 的 bench 窗口之外也要有数 */
-#endif
 #ifdef CONFIG_FNOS_UI_MOTION_STATS
     if (s_motion.active && s_motion_stats.frames) {
         ESP_LOGI(TAG, "motion %d->%d prepare_us=%lld frames=%lu render_avg_us=%lld render_max_us=%lld elapsed_ms=%lu",
@@ -7103,6 +7695,9 @@ static void motion_finish(void)
 #ifdef CONFIG_FNOS_UI_PERF_BENCH
     int64_t seg0 = esp_timer_get_time();
 #endif
+    show(s_ui.nav_tracer, false);
+    if (s_page >= 0 && s_page < FNOS_UI_PAGE_COUNT)
+        show(s_ui.nav_mark[s_page], !s_pair_open);
     s_motion.active = false;
     s_motion.velocity = 0;
     uk_trend_set_page_motion(false);
@@ -7255,7 +7850,7 @@ static void motion_prepare(int from, int to, int direction)
     int64_t snapshot_recv = s_st.recv_ms;
     uint32_t snapshot_ok = s_st.ok_count, snapshot_fail = s_st.fail_count;
     bool snapshot_online = s_st.online, snapshot_ever = s_st.ever_ok;
-    fnos_data_get(&s_st);
+    read_ui_snapshot();
     if (s_st.source_seq != snapshot_seq || s_st.recv_ms != snapshot_recv ||
         s_st.ok_count != snapshot_ok || s_st.fail_count != snapshot_fail ||
         s_st.online != snapshot_online || s_st.ever_ok != snapshot_ever) {
@@ -7268,6 +7863,11 @@ static void motion_prepare(int from, int to, int direction)
     fnos_perf_layout_window(1);
 #endif
     page_layout(to);
+    if (to == 0) {
+        uk_trend_reveal(s_ui.overview_resource[0].chart);
+        uk_trend_reveal(s_ui.overview_resource[1].chart);
+        uk_trend_reveal(s_ui.overview_temp_history);
+    } else if (to == 2) uk_trend_reveal(s_ui.tr_net);
 #ifdef CONFIG_FNOS_UI_PERF_BENCH
     fnos_perf_note_prep_page((uint32_t)(esp_timer_get_time() - layout_at));
     fnos_perf_layout_window(0);
@@ -7500,16 +8100,16 @@ void fnos_ui_request_overlay(int kind)
     atomic_store_explicit(&s_overlay_req, kind, memory_order_relaxed);                          // 只置标志，落地在 ui_tick
 }
 
-void fnos_ui_request_shot(void)
+void fnos_ui_request_shot(fnos_shot_t kind)
 {
     atomic_store_explicit(&s_shot_done, false, memory_order_relaxed);
     atomic_store_explicit(&s_shot_ok, false, memory_order_relaxed);
-    atomic_store_explicit(&s_shot_req, true, memory_order_relaxed);                           // 只置标志，落地在 ui_tick
+    atomic_store(&s_shot_req,kind);                           // 只置标志，落地在 ui_tick
 }
 
 bool fnos_ui_shot_done(void)
 {
-    return atomic_load_explicit(&s_shot_done, memory_order_relaxed);
+    return atomic_load(&s_shot_done);
 }
 
 const uint8_t *fnos_ui_shot_pixels(int *w, int *h)

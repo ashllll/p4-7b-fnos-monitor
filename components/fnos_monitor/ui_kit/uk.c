@@ -605,6 +605,9 @@ void uk_row_show(uk_row_t *r, bool show)
 
 typedef struct {
     int32_t min_col_w, cols, shown, no_stretch;
+#ifdef FNOS_UI_TESTING
+    int32_t relayouts;
+#endif
 } uk_pool_t;
 
 static void pool_delete_cb(lv_event_t *e)
@@ -651,6 +654,20 @@ int32_t uk_pool_cols(lv_obj_t *pool)
 { uk_pool_t *st=lv_obj_get_user_data(pool); return st ? st->cols : 0; }
 int32_t uk_pool_shown(lv_obj_t *pool)
 { uk_pool_t *st=lv_obj_get_user_data(pool); return st ? st->shown : 0; }
+void uk_pool_note_cols(lv_obj_t *pool, int32_t cols)
+{
+    uk_pool_t *st=lv_obj_get_user_data(pool);
+    if (!st) return;
+    int32_t n=(int32_t)lv_obj_get_child_count(pool);
+    if (cols<1) cols=1;
+    if (n>0 && cols>n) cols=n;
+    st->cols=cols;
+    st->shown=n;
+}
+#ifdef FNOS_UI_TESTING
+int32_t uk_pool_relayout_count(lv_obj_t *pool)
+{ uk_pool_t *st=lv_obj_get_user_data(pool); return st ? st->relayouts : 0; }
+#endif
 
 /* ── 清单可读性下限 ───────────────────────────────────────────────────
    池和滚动列建出来就带标记（见 uk_pool_create / fnos_ui.c 的 scroll_col），
@@ -798,6 +815,9 @@ void uk_pool_relayout(lv_obj_t *pool, int32_t min_col_w, bool data_fit, lv_obj_t
     (void)data_fit; /* Inventory views never omit the tail to fill one screen. */
     uk_pool_t *st=lv_obj_get_user_data(pool);
     if (!st) return;
+#ifdef FNOS_UI_TESTING
+    st->relayouts++;
+#endif
     if (min_col_w>0) st->min_col_w=min_col_w;
     int32_t base_gap=UK_ITEM_GAP;
     /* 行距可能被上一次的行对齐撑大过（uk_viewport_snap）：先回到基准，
@@ -964,6 +984,7 @@ typedef struct {
     int32_t right, from, target;
     uint32_t last_paint, started, duration;
     bool sampled, flowing;
+    uint8_t history_hidden;
     float range_value[2], range_velocity[2], range_from[2], range_from_velocity[2];
     int32_t range_target[2], range_announced[2];
     uint32_t range_started;
@@ -976,7 +997,8 @@ static void trend_range_step(void *obj, int32_t elapsed);
 typedef struct {
     float x, y, xscale, yscale;
     int32_t xmin;
-    float ymax;
+    float ymax, arrival;
+    int32_t arriving_x;
 } trend_projection_t;
 
 static trend_projection_t trend_projection(lv_obj_t *obj, lv_chart_series_t *s)
@@ -988,7 +1010,14 @@ static trend_projection_t trend_projection(lv_obj_t *obj, lv_chart_series_t *s)
     float ymax = t->range_valid && !s->y_axis_sec ? t->range_value[1] : chart->ymax[s->y_axis_sec];
     float dy = ymax - ymin;
     lv_area_t content; lv_obj_get_content_coords(obj, &content);
+    float arrival = 1.f;
+    int32_t arriving_x = INT32_MAX;
+    if (t->flowing && t->duration && t->target > t->right) {
+        arriving_x = t->right - t->right % TREND_UNIT + TREND_UNIT;
+        arrival = 1.f - (float)(arriving_x - t->right) / TREND_UNIT;
+    }
     return (trend_projection_t){
+        .arrival = arrival, .arriving_x = arriving_x,
         .x = content.x1 - lv_obj_get_scroll_left(obj),
         .y = content.y1 - lv_obj_get_scroll_top(obj),
         .xscale = dx > 0 ? lv_obj_get_content_width(obj) / dx : 0,
@@ -1004,7 +1033,34 @@ static bool trend_project(lv_chart_t *chart, lv_chart_series_t *s, uint32_t inde
     uint32_t at = (s->start_point + index) % chart->point_cnt;
     if (s->y_points[at] == LV_CHART_POINT_NONE) return false;
     out->x = map->x + (float)((int64_t)s->x_points[at] - map->xmin) * map->xscale;
-    out->y = map->y + (map->ymax - s->y_points[at]) * map->yscale;
+    float y = s->y_points[at];
+    const trend_t *trend = (const trend_t *)chart;
+    float mix = 1.f;
+    if (s->x_points[at] >= map->arriving_x)
+        mix = s->x_points[at] == map->arriving_x ? map->arrival : 0.f;
+    if (trend->history_hidden && index+1 < chart->point_cnt) {
+        /* Each older point opens later. A cubic ease needs no per-point timer or buffer. */
+        float age = (float)(chart->point_cnt-1-index)/(chart->point_cnt-1);
+        float phase = 1.f-trend->history_hidden/235.f;
+        float t = LV_CLAMP(0.f, (phase-age*.64f)/.36f, 1.f);
+        mix *= t*t*(3.f-2.f*t);
+    }
+    if (mix < 1.f && index > 0) {
+        uint32_t previous = (at + chart->point_cnt - 1) % chart->point_cnt;
+        if (s->y_points[previous] != LV_CHART_POINT_NONE) {
+            float start = s->y_points[previous];
+            if (!trend->history_hidden && index > 1 && s->x_points[at] == map->arriving_x) {
+                uint32_t older = (previous + chart->point_cnt - 1) % chart->point_cnt;
+                if (s->y_points[older] != LV_CHART_POINT_NONE) {
+                    /* Continue the incoming slope, limiting it to the measured segment. */
+                    float predicted = start + (start - s->y_points[older]);
+                    start = LV_CLAMP(fminf(start, y), predicted, fmaxf(start, y));
+                }
+            }
+            y = start + (y - start) * mix;
+        }
+    }
+    out->y = map->y + (map->ymax - y) * map->yscale;
     return true;
 }
 
@@ -1125,7 +1181,10 @@ static void trend_event(const lv_obj_class_t *cls, lv_event_t *e)
     if (result != LV_RESULT_OK) return;
     lv_layer_t *layer = lv_event_get_layer(e);
     lv_area_t saved = layer->_clip_area, clip;
-    if (!lv_area_intersect(&clip, &obj->coords, &saved)) return;
+    lv_area_t revealed = obj->coords;
+    /* The newest end is visible first; the time axis and actual samples stay fixed. */
+    revealed.x1 += (lv_area_get_width(&revealed)-1) * ((trend_t *)obj)->history_hidden / 255;
+    if (!lv_area_intersect(&clip, &revealed, &saved)) return;
     layer->_clip_area = clip;
     lv_chart_series_t *series;
     LV_LL_READ_BACK(&chart->series_ll, series)
@@ -1318,10 +1377,31 @@ static void trend_range_step(void *obj, int32_t elapsed)
     trend_range_sample(obj, lv_tick_elaps(t->range_started));
 }
 
+static void trend_reveal_step(void *obj, int32_t hidden)
+{
+    ((trend_t *)obj)->history_hidden = hidden;
+    lv_obj_invalidate(obj);
+}
+
+void uk_trend_reveal(lv_obj_t *chart)
+{
+    if (!chart || !((trend_t *)chart)->sampled || uk_motion_reduced() || UK_NUMBER_REDUCED) return;
+    lv_anim_t anim;
+    lv_anim_init(&anim);
+    lv_anim_set_var(&anim, chart);
+    lv_anim_set_exec_cb(&anim, trend_reveal_step);
+    lv_anim_set_values(&anim, 235, 0);
+    lv_anim_set_duration(&anim, UK_REVEAL_MS);
+    lv_anim_set_path_cb(&anim, uk_anim_path_damped);
+    if (!lv_anim_start(&anim)) trend_reveal_step(chart, 0);
+}
+
 void uk_trend_settle(lv_obj_t *chart)
 {
     if (!chart || !lv_obj_has_class(chart, &trend_class)) return;
     trend_t *t = (trend_t *)chart;
+    lv_anim_delete(chart, trend_reveal_step);
+    if (t->history_hidden) trend_reveal_step(chart, 0);
     lv_anim_delete(chart, trend_step);
     trend_window(chart, t->target);
     t->duration = 0;

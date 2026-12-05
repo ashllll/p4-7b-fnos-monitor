@@ -80,7 +80,8 @@ static esp_err_t esp_event_handler_register(esp_event_base_t base, int32_t id,
     event_register_attempts[seq] = (base == WIFI_EVENT) ? 0 : (id == IP_EVENT_STA_GOT_IP ? 1 : 2);
     return seq == event_register_fail_at ? -1 : 0;
 }
-static atomic_bool s_online, s_configured, s_scan_done, s_scan_want, s_scan_busy, s_connect_wanted, s_reassociate;
+static atomic_bool s_online, s_configured, s_scan_done, s_scan_want, s_scan_busy, s_scan_failed, s_connect_wanted, s_reassociate;
+static int64_t s_scan_started_us;   /* 审计 B28：watchdog 基准（fnos_net.c 新增全局，挂具同步声明） */
 static bool s_started = true;
 static _Atomic uint8_t s_wifi_retry_count;
 static void *s_eg, *s_wifi_retry_timer;

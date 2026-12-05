@@ -54,7 +54,9 @@ void fnos_ui_request_temp_expand(int idx);
    实机验收要有像素证据，而板上没有快门、macOS 也未必给相机权限——这是本机唯一的
    像素通道：fnos_ui_shot_done() 为真后 fnos_ui_shot_pixels() 拿 RGB565 小端、行优先数据。
    失败（截不到）时 done 为真而 pixels 返回 NULL。 */
-void fnos_ui_request_shot(void);
+typedef enum { FNOS_SHOT_PAGE=1, FNOS_SHOT_CPU, FNOS_SHOT_RX, FNOS_SHOT_TX, FNOS_SHOT_TREND } fnos_shot_t;
+void fnos_ui_request_shot(fnos_shot_t kind);
+void fnos_ui_print_number_shot_times(void);
 /* 串口 'shot pair|detail' 用：0 = 配对卡，1 = 当前页第一行的实体详情。
    这两层覆盖物只能点开，板子上没有触摸自动化——不摊开就永远拍不到它们。 */
 void fnos_ui_request_overlay(int kind);

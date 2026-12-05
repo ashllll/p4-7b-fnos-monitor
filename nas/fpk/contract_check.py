@@ -205,7 +205,8 @@ def all_source_keys():
     # （顶层快照的很多字段是后一种，只认字面量会误报）。
     keys = set(re.findall(r'["\']([A-Za-z_0-9]+)["\']\s*:', src))
     keys |= set(re.findall(r'\[\s*["\']([A-Za-z_0-9]+)["\']\s*\]\s*=', src))
-    keys |= set(re.findall(r"\b([A-Za-z_][A-Za-z_0-9]*)\s*=", src))
+    # 审计 B07：原先还收裸标识符赋值 `x =`，会把任意同名变量当字段名，
+    # 字段改名时漏报；只认字典字面量与下标赋值两种真写法。
     return keys
 
 

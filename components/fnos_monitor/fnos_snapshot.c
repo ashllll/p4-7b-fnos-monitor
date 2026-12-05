@@ -169,6 +169,7 @@ bool fnos_status_parse(const char *json, fnos_status_t *out, const char **reason
     s.source_ts=lnum(root,"ts"); s.proto=inum(root,"proto");
     s.source_seq=lnum(root,"seq");
     int64_t source_end=lnum(root,"ts_ms");
+    s.source_ts_ms=source_end;
     s.source_age_valid=metric_number(root,"age_s") && s.source_ts>0 && source_end>0;
     if (s.source_age_valid) {
         double age=number(root,"age_s")*1000.0-(source_end-s.source_ts*1000.0);
@@ -207,7 +208,9 @@ bool fnos_status_parse(const char *json, fnos_status_t *out, const char **reason
         r->want=inum(v,"want"); r->sync_pct=fnum(v,"sync_pct");
     }
     i=0; cJSON_ArrayForEach(v,array(root,"disks")) {
-        fnos_disk_t *r=&s.disks[i++]; TEXT(r->dev,v,"dev"); r->rd_kbs=fnum(v,"rd_kbs"); r->wr_kbs=fnum(v,"wr_kbs");
+        fnos_disk_t *r=&s.disks[i++]; TEXT(r->dev,v,"dev");
+        r->rd_kbs=metric_number(v,"rd_kbs") ? fnum(v,"rd_kbs") : -1;
+        r->wr_kbs=metric_number(v,"wr_kbs") ? fnum(v,"wr_kbs") : -1;
         r->has_read_ms=metric_number(v,"read_ms"); r->read_ms=fnum(v,"read_ms");
         r->has_write_ms=metric_number(v,"write_ms"); r->write_ms=fnum(v,"write_ms");
         TEXT(r->smart,v,"smart"); r->smart_ts=lnum(v,"smart_ts");

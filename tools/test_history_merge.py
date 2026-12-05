@@ -23,7 +23,33 @@ static void *writer(void *arg) {
 }
 int main(int argc,char **argv) {
  assert(argc==2); fnos_sample_t out[FNOS_HIST_MAX]; int64_t next=0; bool reset=false;
- if(!strcmp(argv[1],"quality")) {
+ if(!strcmp(argv[1],"source-clock")) {
+  fnos_status_t st={0};
+  st.source_seq=1;st.source_ts_ms=10000;st.cpu.pct=30;st.net.rx_kbs=200;
+  commit_status(&st,15,200);
+  for(int i=0;i<4;i++){host_timer_us+=200000;commit_status(&st,12,200);}
+  assert(s_status.ok_count==5 && fnos_data_hist_seq()==1);
+  st.source_seq++;st.source_ts_ms+=200;st.cpu.pct=80;st.net.rx_kbs=1200;
+  host_timer_us+=200000;commit_status(&st,12,200);
+  st.source_seq++;st.source_ts_ms+=200;st.cpu.pct=30;st.net.rx_kbs=200;
+  host_timer_us+=200000;commit_status(&st,12,200);
+  assert(fnos_data_hist_read_ex(0,out,3,&next,&reset)==3);
+  assert(out[0].interval_ms==0 && out[1].interval_ms==200 && out[2].interval_ms==200);
+  assert(out[1].cpu==80 && out[1].rx_kbs==1200);
+  assert(s_status.readout.cpu==32 && s_status.readout.rx==240);
+  host_timer_us+=200000;commit_status(&st,12,200);
+  assert(s_status.readout.cpu==32 && fnos_data_hist_seq()==3);
+  st.source_seq=1;st.source_ts_ms=100;st.cpu.pct=9;
+  commit_status(&st,12,200);
+  assert(s_status.readout.cpu==9 && s_status.readout.interval_ms==0);
+  st.source_seq=2;st.source_ts_ms=0;commit_status(&st,11,200);
+  assert(s_status.readout.interval_ms==0);
+  host_timer_us+=200000;commit_status(&st,11,200);
+  host_timer_us+=200000;st.source_seq=3;commit_status(&st,11,200);
+  assert(fnos_data_hist_seq()==6 && s_status.readout.interval_ms==400);
+  assert(s_status.readout.cpu==9);
+  return 0;
+ } else if(!strcmp(argv[1],"quality")) {
   assert(parse_history("{\"rows\":[[1700000000,null,0,3,4,40],[1700000001,12,null,null,null,null],[1700000002,13,41,5,6,42]]}"));
   assert(fnos_data_hist_read_ex(0,out,FNOS_HIST_MAX,&next,&reset)==3);
   assert(isnan(out[0].cpu) && out[0].mem==0 && out[0].rx_kbs==3);
@@ -97,6 +123,10 @@ int main(int argc,char **argv) {
   assert(parse_history("{\"rows\":[[1700000001,1,1,1,1],[1700000002,2,2,2,2],[1700000003,3,3,3,3]]}"));
   assert(fnos_data_hist_read_ex(0,out,FNOS_HIST_MAX,&next,&reset)==FNOS_HIST_MAX && reset);
   assert(out[0].cpu==2 && out[1].cpu==3 && out[2].cpu==100 && out[FNOS_HIST_MAX-1].cpu==100+FNOS_HIST_MAX-3);
+ } else if(!strcmp(argv[1],"hist-backoff")) {
+  /* 审计 Q11：失败退避 1s→2→4→8→16→32→60 封顶；成功复位由 poll_task 走 1s 起点 */
+  int64_t d=1000*1000; const int64_t want[]={2,4,8,16,32,60,60};
+  for(int i=0;i<7;i++){d=hist_backoff_us(d);assert(d==want[i]*1000*1000);}
  } else if(!strcmp(argv[1],"lock")) {
   s_lock=0;assert(fnos_data_hist_seq()==-1);next=7;reset=true;
   assert(fnos_data_hist_read_ex(7,out,4,&next,&reset)==0 && next==7 && !reset);
@@ -139,7 +169,7 @@ static void ui_history_tick(void) {
   cmd=['cc','-std=c11','-pthread','-fsanitize=address,undefined,float-cast-overflow','-fno-sanitize-recover=all','-g','-I'+str(ROOT/'build/config'),'-I'+str(ROOT/'components/fnos_monitor'),'-I'+str(cj),str(p/'test.c'),str(cj/'cJSON.c'),'-lm','-o',str(p/'test')]
   subprocess.run(cmd,check=True,capture_output=True)
   env=dict(os.environ,ASAN_OPTIONS='detect_leaks=0')
-  for case in ('quality','temperature','interval','ui','merge','reset','full','unknown-time','bad-order','capacity','lock','concurrent'):
+  for case in ('source-clock','quality','temperature','interval','ui','merge','reset','full','unknown-time','bad-order','capacity','hist-backoff','lock','concurrent'):
    result=subprocess.run([str(p/'test'),case],capture_output=True,env=env,timeout=20)
    assert result.returncode==0,(case,result.stderr)
   # Fault only this allocation function; leave parser and snapshot allocations real.

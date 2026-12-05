@@ -78,14 +78,15 @@ def link(root, target, *parts):
 def hwmon(root, dev_dir, idx, name, chans):
     """在 devices/<dev_dir> 下建 hwmon<idx> 并挂到 <root>/class/hwmon。
 
-    chans = [(通道序号, 标签或 None, 毫摄氏度)]；标签为 None 就不写 tempN_label。
+    chans = [(通道序号, 标签或 None, 毫摄氏度或 None=没有 input 文件)]；标签为 None 就不写 tempN_label。
     """
     hp = "devices/%s/hwmon/hwmon%d" % (dev_dir, idx)
     mkdir(root, hp)
     link(root, "../..", hp, "device")                     # hwmonN/device → 所属设备
     write(root, name, hp, "name")
     for n, label, milli in chans:
-        write(root, str(milli), hp, "temp%d_input" % n)
+        if milli is not None:
+            write(root, str(milli), hp, "temp%d_input" % n)
         if label:
             write(root, label, hp, "temp%d_label" % n)
     link(root, "../../" + hp, "class/hwmon", "hwmon%d" % idx)
@@ -146,7 +147,7 @@ def build_nas_tree(root):
 
     # ── 主板热区：没有标签、也没有 block/net/drm 认领 → 用 hwmon 名；temp2 读不到
     mkdir(root, "devices/platform/acpitz.0")
-    hwmon(root, "platform/acpitz.0", 6, "acpitz", [(1, None, 28000), (2, None, 0)])
+    hwmon(root, "platform/acpitz.0", 6, "acpitz", [(1, None, 28000), (2, None, None)])
 
     # HBA temperature belongs to the controller, never a downstream SAS disk.
     hba = "pci0000:00/0000:00:1e.0/0000:09:00.0"

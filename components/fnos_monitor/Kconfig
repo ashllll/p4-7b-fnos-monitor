@@ -152,8 +152,9 @@ menu "fnOS monitor"
             range 0 1000
             default 600
             help
-                Damped digits, gauges and bars share this response
-                duration; meters retain a subpixel tail for at most twice it.
+                Scalar readings count on a fixed baseline for at most 480 ms.
+                Compound text rolls for at most 160 ms. Damped gauges and bars use
+                the full response duration and retain a subpixel tail for at most twice it.
                 New targets preserve current position and velocity.
                 Zero disables motion; sampling and history remain unchanged.
 
@@ -177,7 +178,7 @@ menu "fnOS monitor"
         config FNOS_UI_NUMBER_PRESENT_MS
             int "Minimum interval between presented numeric changes (ms)"
             range 0 5000
-            default 600
+            default 160
             help
                 Select the newest numeric reading on one shared presentation
                 beat so rapid telemetry does not continually interrupt digits.
@@ -186,17 +187,17 @@ menu "fnOS monitor"
         config FNOS_UI_NUMBER_STAGGER_MS
             int "Numeric changed-position stagger (ms)"
             range 0 100
-            default 0
+            default 14
 
         config FNOS_UI_NUMBER_MAX_STAGGER_MS
             int "Maximum total numeric stagger (ms)"
             range 0 200
-            default 0
+            default 42
 
         config FNOS_UI_NUMBER_TRAVEL_PCT
             int "Numeric travel (% of font line height)"
-            range 0 50
-            default 4
+            range 0 100
+            default 100
 
         config FNOS_UI_NUMBER_BLUR_PCT
             int "Numeric sampled blur (% of font line height; 0 disables)"

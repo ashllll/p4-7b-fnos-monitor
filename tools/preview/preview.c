@@ -21,6 +21,7 @@
 #include "src/misc/lv_text_private.h"
 #include "src/widgets/chart/lv_chart_private.h"
 #include "fnos_data.h"
+#include "fnos_readout.h"
 #include "fnos_ui.h"
 #include "fnos_net.h"
 #include "ui_kit/uk_theme.h"
@@ -181,7 +182,8 @@ void fnos_net_set_credentials(const char *ssid, const char *pass)
     s_wifi_submit_reason[0] = 0;
 }
 void fnos_net_scan_request(void) { wifi_stub_reset(); }
-bool fnos_net_scan_busy(void)    { return false; }
+static bool s_scan_busy;
+bool fnos_net_scan_busy(void)    { return s_scan_busy; }
 bool fnos_net_scan_failed(void)  { return false; }
 void fnos_net_scan_clear(void)   { }
 int  fnos_net_scan_results(fnos_ap_t *out, int max)
@@ -482,12 +484,26 @@ unsigned fnos_data_poll_interval_ms(void) {
            ? (unsigned)atoi(v) : CONFIG_FNOS_POLL_INTERVAL_MS;
 }
 
-bool fnos_data_get(fnos_status_t *out)
+static bool preview_snapshot(fnos_status_t *out)
 {
-    if (s_override_status) { fnos_status_copy(out,s_override_status); return true; }
+    if (s_override_status) {
+        fnos_status_copy(out,s_override_status);
+        /* Undated modern fixtures emit one source sample per simulated poll. */
+        if (s_state != ST_LEGACY && !out->source_seq) {
+            /* 真机契约（ADR-0015）：同一 seq+ts 的重复帧内容不变；UI 的 B21 分组缓存按这个前提复用。
+               自己管序号的夹具（source_seq 非 0）保持原语义；没管序号的每帧领一个新合成序号，
+               否则取快照再改内容的节会拿旧键命中缓存，用上一节的分组渲染新数据。ts 已有值就不动。 */
+            static int64_t s_fixture_seq;
+            out->source_seq = ++s_fixture_seq;
+            if (!out->source_ts_ms)
+                out->source_ts_ms = 1 + (int64_t)(lv_tick_get() / fnos_data_poll_interval_ms()) * fnos_data_poll_interval_ms();
+        }
+        return true;
+    }
     if (s_state == ST_LOCKBUSY) return true; /* 与数据层锁超时一致：out 保持原值 */
     if (s_state == ST_WARMING) { fnos_status_release(out); return false; }
     fill_live(out);
+    if (s_state != ST_LEGACY) out->source_ts_ms = 1 + (int64_t)lv_tick_get();
     if (s_state == ST_HEALTHY) {
         for (int i=0;i<out->ndisks;i++) fnos_status_text(out,&out->disks[i].smart,"passed");
         out->nalerts = 0;
@@ -566,6 +582,43 @@ bool fnos_data_get(fnos_status_t *out)
         out->fail_count += 12;
     }
     return true;
+}
+
+/* Mirror publication independently of UI consumption, using the firmware's clock and window. */
+static void preview_publish(fnos_status_t *st)
+{
+    static fnos_sample_clock_t clock;
+    static fnos_readings_t reading;
+    static float cpu[FNOS_HIST_MAX], rx[FNOS_HIST_MAX], tx[FNOS_HIST_MAX];
+    static uint32_t intervals[FNOS_HIST_MAX];
+    static int head, count;
+    static bool online;
+    bool cached = online && !st->source_ts_ms && !st->source_seq && st->recv_ms == clock.received_ms;
+    if (st->online && !cached && fnos_sample_accept(&clock, st, !online, &reading.interval_ms)) {
+        bool cpu_live = true, net_live = true;
+        for (int i = 0; i < st->nmods; i++) {
+            if (!strcmp(st->mods[i].name, "cpu")) cpu_live = !strcmp(st->mods[i].status, "ok");
+            if (!strcmp(st->mods[i].name, "net")) net_live = !strcmp(st->mods[i].status, "ok");
+        }
+        cpu[head] = cpu_live ? st->cpu.pct : NAN;
+        rx[head] = net_live ? st->net.rx_kbs : NAN;
+        tx[head] = net_live ? st->net.tx_kbs : NAN;
+        intervals[head] = reading.interval_ms;
+        if (count < FNOS_HIST_MAX) count++;
+        reading.cpu = fnos_readout_average(cpu, intervals, head, count);
+        reading.rx = fnos_readout_average(rx, intervals, head, count);
+        reading.tx = fnos_readout_average(tx, intervals, head, count);
+        head = (head + 1) % FNOS_HIST_MAX;
+    }
+    online = st->online;
+    st->readout = reading;
+}
+
+bool fnos_data_get(fnos_status_t *out)
+{
+    bool ok = preview_snapshot(out);
+    preview_publish(out);
+    return ok;
 }
 
 void fnos_data_diag(fnos_data_diag_t *out)
@@ -1622,6 +1675,182 @@ static lv_obj_t *visible_text(lv_obj_t *o, const char *text)
     return NULL;
 }
 
+static void regression_tick(void);
+static lv_obj_t *find_widget(lv_obj_t *root, const lv_obj_class_t *type);
+
+/* Hidden pages keep their widgets in the active screen tree; this finder is the
+   same as visible_text() but without the HIDDEN prune, for pre-entry geometry. */
+static lv_obj_t *any_text(lv_obj_t *o, const char *text)
+{
+    if (lv_obj_has_class(o, &lv_label_class) && strcmp(lv_label_get_text(o), text) == 0) return o;
+    for (uint32_t i = 0; i < lv_obj_get_child_count(o); i++) {
+        lv_obj_t *found = any_text(lv_obj_get_child(o, i), text);
+        if (found) return found;
+    }
+    return NULL;
+}
+
+static lv_obj_t *net_pool_any(void)
+{
+    lv_obj_t *label = any_text(lv_screen_active(), "网口与接口");
+    if (!label) return NULL;
+    lv_obj_t *card = lv_obj_get_parent(lv_obj_get_parent(label));
+    lv_obj_t *body = card ? uk_card_body(card) : NULL;
+    if (!body) return NULL;
+    for (uint32_t i = 0; i < lv_obj_get_child_count(body); i++) {
+        lv_obj_t *child = lv_obj_get_child(body, i);
+        if (lv_obj_has_flag(child, LV_OBJ_FLAG_USER_2)) return child;
+    }
+    return NULL;
+}
+
+static void net_geom_fixture(fnos_status_t *f, int max_nets, bool long_name)
+{
+    fnos_counts_t counts = {0};
+    counts.mods = 1;
+    counts.nets = max_nets;
+    assert(fnos_status_create(f, &counts));
+    f->ever_ok = f->online = true;
+    f->recv_ms = 5000;
+    f->source_seq = 1;
+    assert(fnos_status_text(f, &f->mods[0].name, "%s", "net"));
+    assert(fnos_status_text(f, &f->mods[0].status, "%s", "ok"));
+    assert(fnos_status_text(f, &f->net.ifname, "%s", "eth0"));
+    assert(fnos_status_text(f, &f->net.state, "%s", "up"));
+    f->net.speed_mbps = 2500;
+    f->net.physical = true;
+    for (int i = 0; i < max_nets; i++) {
+        char ifname[160];
+        if (long_name && i == 0)
+            snprintf(ifname, sizeof ifname, "enp1s0f0np0-uplink-%02d-a-very-long-interface-name", i);
+        else
+            snprintf(ifname, sizeof ifname, "eth%d", i);
+        assert(fnos_status_text(f, &f->nets[i].ifname, "%s", ifname));
+        assert(fnos_status_text(f, &f->nets[i].state, "%s", "up"));
+        f->nets[i].speed_mbps = 2500;
+        f->nets[i].physical = true;
+        f->nets[i].rx_kbs = 120.0f + i;
+        f->nets[i].tx_kbs = 80.0f + i;
+    }
+}
+
+/* The geometry a real first entry settles to: width-driven column count capped
+   by the actual row count (uk_pool_width_cols caps by n only when n > 0). */
+static void net_assert_geometry(lv_obj_t *pool, int n, const char *tag)
+{
+    assert(pool);
+    assert((int)lv_obj_get_child_count(pool) == n);
+    int32_t pool_w = lv_obj_get_content_width(pool);
+    int32_t gap = lv_obj_get_style_pad_column(pool, 0);
+    int32_t cols = uk_pool_width_cols(pool);
+    if (cols < 1) cols = 1;
+    if (cols > n) cols = n;
+    int32_t want_w = (pool_w - gap * (cols - 1)) / cols;
+    int32_t max_h = 0;
+    for (uint32_t i = 0; i < lv_obj_get_child_count(pool); i++) {
+        int32_t h = lv_obj_get_height(lv_obj_get_child(pool, i));
+        if (h > max_h) max_h = h;
+    }
+    fprintf(stderr, "net-geom %s: n=%d cols=%d cols_state=%d relayouts=%d pool_w=%d row_w=%d row_h=%d\n",
+            tag, n, (int)cols, (int)uk_pool_cols(pool), (int)uk_pool_relayout_count(pool),
+            (int)pool_w, (int)want_w, (int)max_h);
+    assert(uk_pool_cols(pool) == cols && "uk pool column state must match real geometry");
+    for (uint32_t i = 0; i < lv_obj_get_child_count(pool); i++) {
+        lv_obj_t *row = lv_obj_get_child(pool, i);
+        assert(lv_obj_get_width(row) == want_w);
+        assert(lv_obj_get_height(row) == max_h);
+    }
+}
+
+static void verify_net_geometry(const char *scenario)
+{
+    int initial = 2, target = 2, pre_ticks = 0;
+    int expect_relayouts = 0;   /* -1: at least one; -2: not asserted */
+    bool long_name = false, partial_entry = false;
+    if (!strcmp(scenario, "1")) initial = target = 1;
+    else if (!strcmp(scenario, "2")) initial = target = 2;
+    else if (!strcmp(scenario, "12")) initial = target = 12;
+    else if (!strcmp(scenario, "long")) { initial = target = 2; long_name = true; }
+    else if (!strcmp(scenario, "grow")) { initial = 4; target = 6; pre_ticks = 2; }
+    else if (!strcmp(scenario, "shrink")) { initial = 6; target = 2; pre_ticks = 8; }
+    else if (!strcmp(scenario, "enter")) { initial = target = 6; pre_ticks = 4; partial_entry = true; expect_relayouts = -1; }
+    else if (!strcmp(scenario, "cols")) { initial = 1; target = 2; pre_ticks = 2; expect_relayouts = 1; }
+    else if (!strcmp(scenario, "shrink-cols")) { initial = 2; target = 1; pre_ticks = 2; expect_relayouts = 1; }
+    else assert(!"unknown PREVIEW_NET_GEOMETRY scenario");
+
+    const int previous_page = fnos_ui_page();
+    fnos_status_t fixture = {0};
+    net_geom_fixture(&fixture, initial > target ? initial : target, long_name);
+    fixture.nnets = initial;
+    s_override_status = &fixture;
+    fnos_ui_set_page(0);
+    regression_tick();
+    regression_tick();
+    for (int i = 0; i < pre_ticks; i++) regression_tick();
+    if (initial != target) fixture.nnets = target;
+
+#if CONFIG_FNOS_UI_NET_PREP
+    if (partial_entry) {
+        /* "enter": enter while the stage still holds fewer than `target` rows.
+           The partial stage must not be visible through page2 yet. */
+        lv_obj_t *hidden_pool = net_pool_any();
+        assert(hidden_pool);
+        assert((int)lv_obj_get_child_count(hidden_pool) == 0 &&
+               "partial stage must not be attached before entry");
+    } else {
+        for (int i = 0, limit = target * 4 + 40; i < limit; i++) {
+            regression_tick();
+            lv_obj_t *pool = net_pool_any();
+            if (pool && (int)lv_obj_get_child_count(pool) == target) break;
+            assert(i + 1 < limit && "network prebuild did not settle");
+        }
+        for (int i = 0; i < 3; i++) regression_tick();
+        lv_obj_t *hidden_pool = net_pool_any();
+        assert(hidden_pool);
+        net_assert_geometry(hidden_pool, target, "pre-entry");
+        int32_t nrel = uk_pool_relayout_count(hidden_pool);
+        if (expect_relayouts >= 0) assert(nrel == expect_relayouts);
+        else if (expect_relayouts == -1) assert(nrel >= 1);
+    }
+#else
+    (void)pre_ticks;
+    for (int i = 0; i < 3; i++) regression_tick();
+    lv_obj_t *hidden_pool = net_pool_any();
+    assert(hidden_pool);
+    assert((int)lv_obj_get_child_count(hidden_pool) == 0 &&
+           "NET_PREP off must not populate the hidden network pool");
+#endif
+
+    fnos_ui_set_page(2);
+    fnos_ui_motion_settle();
+    for (int i = 0; i < 6; i++) regression_tick();
+    assert(fnos_ui_page() == 2);
+    assert(visible_text(lv_screen_active(), "网口与接口"));
+    lv_obj_t *pool = net_pool_any();
+    net_assert_geometry(pool, target, "entry");
+    lv_obj_t *first = lv_obj_get_child(pool, 0);
+    lv_obj_t *name = find_widget(first, &lv_label_class);
+    assert(name && strstr(lv_label_get_text(name), fixture.nets[0].ifname));
+#if CONFIG_FNOS_UI_NET_PREP
+    int32_t entry_rel = uk_pool_relayout_count(pool);
+    if (expect_relayouts >= 0) assert(entry_rel == expect_relayouts);
+    else if (expect_relayouts == -1) assert(entry_rel >= 1);
+#endif
+
+    /* stale/partial freshness: the retained reading must be labelled, not animated as live. */
+    fixture.online = false;
+    fixture.source_seq++;
+    for (int i = 0; i < 3; i++) regression_tick();
+    assert(visible_text_containing(lv_screen_active(), "上次 ·"));
+
+    s_override_status = NULL;
+    fnos_ui_set_page(previous_page);
+    fnos_ui_motion_settle();
+    regression_tick();
+    fnos_status_release(&fixture);
+    printf("checks: network prebuild geometry %s PASS\n", scenario);
+}
+
 /* Container identities must retain collector order through repeated reflows
    and when a larger snapshot adds new rows to an already split pool. */
 static void verify_container_order(void)
@@ -1910,6 +2139,337 @@ static int assert_usage_bars(lv_obj_t *root, uint32_t color)
     return count;
 }
 
+static void settle_readout_window(void)
+{
+    /* Fill the source window, then allow a full 0–100 CPU sweep at 0.6 pp/s. */
+    for (int ms = 0; ms < 11000; ms += 500) regression_tick();
+    vtick_advance(167000);
+    regression_tick();
+}
+
+/* Compare the pixels inside the digits; adjacent arcs and units animate separately. */
+static uint32_t readout_pixels(lv_obj_t *label)
+{
+    lv_area_t a;
+    lv_obj_get_content_coords(label, &a);
+    assert(a.x1 >= 0 && a.y1 >= 0 && a.x2 < s_scr_w && a.y2 < s_scr_h);
+    uint32_t hash = 2166136261u;
+    for (int y = a.y1 + 4; y <= a.y2 - 4; y++)
+        for (int x = a.x1 + 2; x <= a.x2 - 2; x++)
+            hash = (hash ^ s_frame[y * s_scr_w + x]) * 16777619u;
+    return hash;
+}
+
+/* Check the product bindings, not just a standalone number widget. */
+static void verify_page_readout_frames(fnos_status_t *f)
+{
+    if (UK_NUMBER_REDUCED || UK_NUMBER_MS < 480 || UK_NUMBER_PRESENT_MS > 200) return;
+    assert(f->ntemps >= 2 && !strcmp(f->temps[0].dev, f->temps[1].dev));
+    f->ntemps = 2;
+    const int pages[] = {0, 2, 3, 4};
+    for (unsigned i = 0; i < sizeof pages / sizeof pages[0]; i++) {
+        int page = pages[i];
+        f->mem.pct = f->http_ms = 31;
+        f->temps[0].c = 31; f->temps[1].c = 32;
+        fnos_ui_set_page(page); fnos_ui_motion_settle(); regression_tick();
+        if (page == 4) { fnos_ui_request_temp_expand(0); regression_tick(); }
+        lv_obj_t *label = visible_text(lv_screen_active(), page == 2 ? "31" : page == 3 ? "32.0" : "31.0");
+        assert(label);
+        lv_obj_scroll_to_view_recursive(label, LV_ANIM_OFF); lv_obj_update_layout(label);
+        lv_refr_now(NULL);
+        uint32_t ink = readout_pixels(label);
+        unsigned changes = 0;
+        for (int sample = 1; sample <= 3; sample++) {
+            f->source_seq++; f->source_ts_ms += 200;
+            f->mem.pct = 31 + 10 * sample;
+            f->http_ms = 31 + 40 * sample; /* Integer ms need a large enough ramp to distinguish frames. */
+            f->temps[0].c = f->mem.pct; f->temps[1].c = f->mem.pct + 1;
+            for (int frame = 0; frame < 10; frame++) {
+                vtick_advance(20); lv_timer_handler(); lv_refr_now(NULL);
+                uint32_t next = readout_pixels(label);
+                changes += next != ink; ink = next;
+            }
+        }
+        fprintf(stderr, "page %d: %u visible changes across 30 frames (%s)\n", page, changes, lv_label_get_text(label));
+        assert(changes >= 12 && !strcmp(lv_label_get_text(label), page == 2 ? "151" : page == 3 ? "62.0" : "61.0"));
+    }
+}
+
+#include "disk_motion_regression.h"
+#include "readout_slew_regression.h"
+
+/* Use the actual labels and the display clock. A sustained step fills five seconds of samples. */
+static void verify_readout_window(void)
+{
+    const int previous_page = fnos_ui_page();
+    preview_state_t previous_state = s_state;
+    const fnos_status_t *previous = s_override_status;
+    bool reduced = uk_motion_reduced();
+    bool animate = !UK_NUMBER_REDUCED && UK_NUMBER_MS;
+    fnos_status_t f = {0};
+    fill_live(&f);
+    f.nmods = 0;
+    f.online = false;
+    s_override_status = &f;
+    uk_motion_set_reduced(false);
+    fnos_ui_set_page(0);
+    regression_tick();
+    f.online = true;
+    f.source_seq = 1; f.source_ts_ms = 10000;
+    f.cpu.pct = 30; f.net.rx_kbs = 2 * 1024; f.net.tx_kbs = 1024;
+    regression_tick();
+    lv_obj_t *cpu = visible_text(overview_object("CPU", &lv_obj_class), "30.0");
+    lv_obj_t *net = overview_object("网络吞吐", &lv_obj_class);
+    lv_obj_t *rx = visible_text(net, "2.00");
+    assert(cpu && rx);
+    lv_obj_t *gauge = overview_object("CPU", &lv_arc_class);
+    lv_refr_now(NULL);
+    unsigned changes = 0, gap = 0, max_gap = 0;
+    /* The screen misses the pulse; reduced motion exposes its exact five-second mean before slew. */
+    uk_motion_set_reduced(true);
+    f.source_seq++; f.source_ts_ms += 200; f.cpu.pct = 80; f.net.rx_kbs = 12*1024;
+    vtick_advance(200); preview_publish(&f);
+    f.source_seq++; f.source_ts_ms += 200; f.cpu.pct = 30; f.net.rx_kbs = 2*1024;
+    vtick_advance(200); preview_publish(&f);
+    regression_tick(); regression_tick();
+    assert(!strcmp(lv_label_get_text(cpu), "32.0") && !strcmp(lv_label_get_text(rx), "2.40"));
+    uk_motion_set_reduced(false);
+    f.source_seq = 1; f.source_ts_ms = 10000;
+    regression_tick(); lv_refr_now(NULL);
+    uint32_t cpu_ink = readout_pixels(cpu), rx_ink = readout_pixels(rx);
+    double max_error = 0;
+    float last_cpu = 30, last_rx = 2;
+    /* The input steps at 200 ms. Repeated real samples arrive during the entire ramp. */
+    for (unsigned ms = 20; ms <= 8000; ms += 20) {
+        if (ms % 200 == 0) {
+            f.source_seq++; f.source_ts_ms += 200;
+            f.cpu.pct = 32.5f; f.net.rx_kbs = 2.25f * 1024;
+        }
+        vtick_advance(20); lv_timer_handler(); lv_refr_now(NULL);
+        float stamp = atof(lv_label_get_text(cpu)), rate = atof(lv_label_get_text(rx));
+        uint32_t c = readout_pixels(cpu), r = readout_pixels(rx);
+        double t = fmin(1., fmax(0., ((double)ms - 200) / 5000));
+        max_error = fmax(max_error, fabs(stamp - (30 + 2.5*t)));
+        assert(stamp >= last_cpu && rate >= last_rx);
+        if (stamp != last_cpu) {
+            changes++;
+            assert(c != cpu_ink);
+        }
+        if (rate != last_rx) assert(r != rx_ink);
+        if (ms > 200 && ms <= 5200) {
+            gap = stamp == last_cpu ? gap + 20 : 0;
+            max_gap = LV_MAX(max_gap, gap);
+        }
+        if (ms > 5600) assert(c == cpu_ink && r == rx_ink);
+        assert(fabs((stamp - 30) / 10 - (rate - 2)) < .011);
+        assert(fabs(lv_arc_get_value(gauge) / (double)UK_METER_SCALE - stamp) < .16);
+        last_cpu = stamp; last_rx = rate; cpu_ink = c; rx_ink = r;
+    }
+    fprintf(stderr, "Continuous step: %u visible changes, longest unchanged %.2f s, max CPU error %.2f pp\n",
+            changes, max_gap/1000., max_error);
+    assert(last_cpu == 32.5f && last_rx == 2.25f && changes >= 20U);
+    assert(max_gap <= (animate ? 260U : 400U) && max_error < (animate ? .15 : .14));
+
+    /* A 1 Hz source delivered up to one poll late spans several five-second boundaries. */
+    unsigned next = 1, cpu_gap = 0, rx_gap = 0, longest = 0;
+    float half_second_cpu = 0, half_second_rx = 0, speed_error = 0, rx_speed_error = 0;
+    for (unsigned ms = 20; ms <= 16000; ms += 20) {
+        if (ms == next*1000 + (next%3 == 0 ? 200 : 0)) {
+            f.source_seq++; f.source_ts_ms += 1000;
+            f.cpu.pct = 32.5f + .5f*next; f.net.rx_kbs = (2.25f - .05f*next) * 1024;
+            next++;
+        }
+        vtick_advance(20); lv_timer_handler(); lv_refr_now(NULL);
+        float stamp = atof(lv_label_get_text(cpu)), rate = atof(lv_label_get_text(rx));
+        assert(stamp >= last_cpu && rate <= last_rx);
+        if (ms >= 6000) {
+            cpu_gap = stamp == last_cpu ? cpu_gap + 20 : 0;
+            rx_gap = rate == last_rx ? rx_gap + 20 : 0;
+            longest = LV_MAX(longest, LV_MAX(cpu_gap, rx_gap));
+            if (animate) assert(stamp - last_cpu <= .31 && last_rx - rate <= .11);
+        }
+        if (ms >= 8000 && ms % 500 == 0) {
+            if (half_second_cpu > 0) {
+                speed_error = fmaxf(speed_error, fabsf(stamp - half_second_cpu - .25f));
+                rx_speed_error = fmaxf(rx_speed_error, fabsf(half_second_rx - rate - .025f));
+            }
+            half_second_cpu = stamp;
+            half_second_rx = rate;
+        }
+        last_cpu = stamp; last_rx = rate;
+    }
+    fprintf(stderr, "16 s ramp with late packets: longest unchanged %.2f s, CPU %.1f, RX %.2f MB/s\n",
+            longest / 1000., last_cpu, last_rx);
+    fprintf(stderr, "Half-second max deviation on steady ramps: CPU %.2f pp, RX %.3f MB/s\n",
+            speed_error, rx_speed_error);
+    if (animate) assert(speed_error < .11f && rx_speed_error < .015f);
+    /* A 0.1 pp digit at 0.5 pp/s takes 200 ms; allow one 100 ms presentation cadence. */
+    assert(longest <= (animate ? 300U : 1200U) && last_cpu > 38.25 && last_rx < 1.67);
+    /* Producer keeps sampling through a 400 ms UI stall; recovery must keep its slope. */
+    const int64_t saved_clock = s_motion_clock_us;
+    const float saved_tx = f.net.tx_kbs;
+    for (int page = 0; page <= 2; page += 2) {
+        f.source_seq = 1; f.source_ts_ms = 1000;
+        f.recv_ms = s_motion_clock_us / 1000;
+        f.cpu.pct = 10; f.net.rx_kbs = 20*1024; f.net.tx_kbs = 5*1024;
+        regression_tick();
+        fnos_ui_set_page(page); fnos_ui_motion_settle(); regression_tick();
+        lv_obj_t *labels[3] = {cpu, rx, NULL};
+        if (page == 2) {
+            const char *titles[] = {"下行速率", "上行速率", "双向合计"};
+            const char *initial[] = {"20.0", "5.00", "25.0"};
+            for (int j = 0; j < 3; j++) {
+                lv_obj_t *title = visible_text(lv_screen_active(), titles[j]);
+                assert(title);
+                labels[j] = visible_text(lv_obj_get_parent(title), initial[j]);
+                assert(labels[j]);
+            }
+        }
+        /* TX display slope is the ADR-0017 band cap (.117 MB/s), not the .5 MB/s source ramp;
+           the five-second mean holds it under the 10000 KB/s promotion for the whole window. */
+        const double slope[] = {page ? .1 : .5, page ? .117 : .1, page ? .217 : .6};
+        const double tolerance[] = {.11, page ? .021 : .11, .11};
+        double previous[3] = {0}, max_error[3] = {0};
+        for (unsigned ms = 10; ms <= 11400; ms += 10) {
+            vtick_advance(10); s_motion_clock_us += 10000;
+            if (ms % 50 == 0) {
+                f.source_seq++; f.source_ts_ms = 1000 + ms;
+                f.recv_ms = s_motion_clock_us / 1000;
+                f.cpu.pct = 10 + .0005f*ms;
+                f.net.rx_kbs = (20 + .0001f*ms)*1024;
+                f.net.tx_kbs = (5 + .0005f*ms)*1024;
+                preview_publish(&f);
+            }
+            if (ms % 20 || (ms > 10000 && ms < 10400)) continue;
+            lv_timer_handler(); lv_refr_now(NULL);
+            if (ms >= 10400 && (ms - 10400) % 200 == 0) {
+                for (int j = 0; j < (page ? 3 : 2); j++) {
+                    double value = atof(lv_label_get_text(labels[j]));
+                    if (ms > 10400 && animate) {
+                        double error = fabs(value - previous[j] - slope[j]*.2);
+                        max_error[j] = fmax(max_error[j], error);
+                        if (error > tolerance[j])
+                            fprintf(stderr, "Dropped-frame slope page=%d t=%u metric=%d delta=%.3f expected=%.3f\n",
+                                    page, ms, j, value-previous[j], slope[j]*.2);
+                        assert(error <= tolerance[j]);
+                    }
+                    previous[j] = value;
+                }
+            }
+        }
+        if (animate) {
+            fprintf(stderr, "Dropped-frame 200 ms max errors (page %d):", page);
+            for (int j = 0; j < (page ? 3 : 2); j++) fprintf(stderr, " %.3f", max_error[j]);
+            fputc('\n', stderr);
+        }
+    }
+    s_motion_clock_us = saved_clock;
+    f.recv_ms = saved_clock / 1000;
+    f.net.tx_kbs = saved_tx;
+    fnos_ui_set_page(0); fnos_ui_motion_settle();
+    f.source_seq = 1; f.source_ts_ms = 1000;
+    f.cpu.pct = 50; f.net.rx_kbs = 12*1024;
+    regression_tick();
+
+    fnos_ui_set_page(2); fnos_ui_motion_settle(); regression_tick();
+    lv_obj_t *down = visible_text(lv_obj_get_parent(visible_text(lv_screen_active(), "下行速率")), "12.0");
+    lv_obj_t *total = visible_text(lv_obj_get_parent(visible_text(lv_screen_active(), "双向合计")), "13.0");
+    assert(down && total);
+    /* One real 200 ms excursion, followed by duplicate polls and a return to baseline. */
+    double lowest = 12;
+    for (unsigned i = 0; i < 65; i++) {
+        if (i != 1) {
+            f.source_seq++; f.source_ts_ms += i == 2 ? 400 : 200;
+            f.net.rx_kbs = (i ? 12 : 2) * 1024;
+        }
+        vtick_advance(200); lv_timer_handler(); lv_refr_now(NULL);
+        double value = atof(lv_label_get_text(down));
+        lowest = fmin(lowest, value);
+        assert(fabs(atof(lv_label_get_text(total)) - value - 1) <= .11);
+    }
+    assert(fabs(lowest - 11.6) <= .051 && !strcmp(lv_label_get_text(down), "12.0"));
+
+    /* Descend through MB/s to KB/s with uneven render intervals on the network page. */
+    f.source_seq = 1; f.source_ts_ms = 1000; f.net.rx_kbs = 1433.6f;
+    regression_tick();
+    lv_obj_t *unit = visible_text(lv_obj_get_parent(down), "MB/s");
+    assert(unit && !strcmp(lv_label_get_text(down), "1.40"));
+    f.net.rx_kbs = 900;
+    f.source_seq++; f.source_ts_ms += 200;
+    vtick_advance(200); lv_timer_handler(); lv_refr_now(NULL);
+    double last_kbs = 1433.6;
+    unsigned elapsed = 0;
+    const unsigned intervals[] = {19, 52, 29};
+    for (unsigned frame = 0; elapsed < 5600; frame++) {
+        unsigned dt = intervals[frame % 3];
+        elapsed += dt;
+        if (elapsed % 200 == 0) { f.source_seq++; f.source_ts_ms += 200; }
+        vtick_advance(dt); lv_timer_handler(); lv_refr_now(NULL);
+        const char *scale = lv_label_get_text(unit);
+        assert(!strcmp(scale, "MB/s") || !strcmp(scale, "KB/s"));
+        double kbs = atof(lv_label_get_text(down)) * (!strcmp(scale, "MB/s") ? 1024 : 1);
+        double expected = 1433.6 - 533.6 * fmin(elapsed / 5000., 1.);
+        assert(kbs <= last_kbs && fabs(kbs - expected) < 62);
+        last_kbs = kbs;
+    }
+    assert(last_kbs == 900 && !strcmp(lv_label_get_text(unit), "KB/s"));
+
+    fnos_ui_set_page(0); fnos_ui_motion_settle(); regression_tick();
+    uk_motion_set_reduced(true);
+    f.nmods = 1;
+    fnos_status_text(&f, &f.mods[0].name, "cpu");
+    fnos_status_text(&f, &f.mods[0].status, "denied");
+    f.source_seq++; f.source_ts_ms += 200;
+    regression_tick();
+    assert(!strcmp(lv_label_get_text(cpu), "--"));
+    fnos_status_text(&f, &f.mods[0].status, "ok");
+    f.source_seq++; f.source_ts_ms += 200; f.cpu.pct = 20;
+    regression_tick();
+    assert(!strcmp(lv_label_get_text(cpu), "20.0"));
+    /* Duplicates cannot increase the weight of a short sample. */
+    f.cpu.pct = 80; f.source_seq++; f.source_ts_ms += 125;
+    regression_tick(); regression_tick();
+    assert(!strcmp(lv_label_get_text(cpu), "21.5"));
+    f.cpu.pct = 20; f.source_seq++; f.source_ts_ms += 4900;
+    regression_tick();
+    assert(fabs(atof(lv_label_get_text(cpu)) - 21.2) <= .1);
+    f.source_seq++; f.source_ts_ms += 200;
+    regression_tick();
+    assert(!strcmp(lv_label_get_text(cpu), "20.0"));
+
+    const int rates[] = {32, 1023, 1025, 970, 910};
+    const char *const expected[] = {"32", "1023", "1.00", "0.95", "910"};
+    f.net.tx_kbs = 4096;
+    for (unsigned i = 0; i < sizeof rates / sizeof rates[0]; i++) {
+        f.source_seq++; f.source_ts_ms += 10000; f.net.rx_kbs = rates[i];
+        for (int k = 0; k <= 10; k++) regression_tick();
+        assert(!strcmp(lv_label_get_text(rx), expected[i]));
+    }
+    assert(visible_text(net, "KB/s") && visible_text(net, "4.00") && visible_text(net, "MB/s"));
+    f.source_seq = 1; f.net.rx_kbs = 9 * 1024;
+    regression_tick();
+    assert(!strcmp(lv_label_get_text(rx), "9.00"));
+    s_state = ST_LEGACY;
+    f.source_seq = f.source_ts_ms = 0; f.recv_ms = 1000; f.cpu.pct = 5;
+    regression_tick();
+    assert(!strcmp(lv_label_get_text(cpu), "5.0"));
+    f.recv_ms += 1000; f.cpu.pct = 25;
+    regression_tick();
+    f.recv_ms += 4000; f.cpu.pct = 5;
+    for (int k = 0; k < 10; k++) regression_tick();
+    assert(!strcmp(lv_label_get_text(cpu), "9.0"));
+    s_state = previous_state;
+    uk_motion_set_reduced(false);
+    verify_readout_slew();
+    verify_disk_readout_frames();
+    verify_page_readout_frames(&f);
+    uk_motion_set_reduced(reduced);
+    s_override_status = previous;
+    fnos_ui_set_page(previous_page); regression_tick();
+    fnos_status_release(&f);
+    puts("checks: CPU and network presentation windows, impulse, sustained step and idle PASS");
+}
+
 /* Load colours agree across gauges and bars; histories keep metric identity. */
 static void verify_usage_colors(void)
 {
@@ -1927,6 +2487,7 @@ static void verify_usage_colors(void)
     assert(uk_pct_color(100) == colors[2]);
     assert(uk_pct_color(NAN) == UK_OFF && uk_pct_color(INFINITY) == UK_OFF);
     for (int i = 0; i < 3; i++) {
+        fixture.source_ts_ms += 2000; /* Independent settled samples for each threshold. */
         fixture.cpu.pct = fixture.mem.pct = fixture.vols[0].pct = values[i];
         fixture.vols[0].total_gb = 100;
         fixture.vols[0].used_gb = values[i];
@@ -2277,13 +2838,13 @@ static void verify_overview_charts(void)
         assert(find_widget(card, &lv_arc_class));
         assert(!find_widget(card, &lv_chart_class));
         assert(!find_widget(card, &lv_bar_class));
-        assert(visible_text(card, "0") && visible_text(card, "%"));
+        assert(visible_text(card, "0.0") && visible_text(card, "%"));
     }
     /* Gauges and numeric values share the same real-zero contract. */
     assert(lv_arc_get_value(overview_object("CPU", &lv_arc_class)) == 0);
     assert(lv_arc_get_value(overview_object("内存", &lv_arc_class)) == 0);
-    assert(visible_text(overview_object("CPU", &lv_obj_class), "0"));
-    assert(visible_text(overview_object("内存", &lv_obj_class), "0"));
+    assert(visible_text(overview_object("CPU", &lv_obj_class), "0.0"));
+    assert(visible_text(overview_object("内存", &lv_obj_class), "0.0"));
     snapshot("10-overview-zero");
     lv_obj_t *temp_card = overview_object("最热温度", &lv_obj_class);
     assert(visible_text(temp_card, "历史"));
@@ -2300,8 +2861,7 @@ static void verify_overview_charts(void)
     regression_tick();
     assert(chart_values_equal(cpu, 0, 17) == 1 && chart_values_equal(mem, 0, 42) == 1);
     assert(chart_values_equal(temp, 0, 71) == 1);
-    /* Raw history updates on this sample; current labels share the 600 ms publish beat. */
-    for (int i = 0; i < 8; i++) regression_tick();
+    settle_readout_window();
     assert(visible_text(temp_card, "CPU") && visible_text(temp_card, "95.0"));
     assert(chart_values_equal(cpu, 0, 17) == 1);
     assert(lv_arc_get_value(overview_object("CPU", &lv_arc_class)) == 17 * UK_METER_SCALE);
@@ -2314,7 +2874,7 @@ static void verify_overview_charts(void)
     fixture.vols[0].free_gb = 50;
     fixture.vols[0].pct = 94.7;
     regression_tick();
-    /* Capacity numerics use the same timed publication as CPU and memory. */
+    /* Let the capacity controls finish presenting the new inventory. */
     for (int i = 0; i < 8; i++) regression_tick();
     lv_obj_t *capacity_card = overview_object("存储容量", &lv_obj_class);
     /* 1000 GB 里 900 已用、50 可用，差额 50 是文件系统保留块：条按 900/950 算，
@@ -3069,6 +3629,11 @@ static void verify_temperature_colors(void)
     s_state = ST_HEALTHY;
     fnos_status_t fixture = {0};
     if (!fnos_data_get(&fixture)) abort();
+    /* 本夹具会在循环里改温度内容。真机契约（ADR-0015）：内容变 ⇒ 序号变；
+       这里把继承来的序号清零，交给 preview_snapshot 的合成序号每帧领新号，
+       否则 UI 的 B21 分组缓存会拿旧键命中上一帧分组。 */
+    fixture.source_seq = 0;
+    fixture.source_ts_ms = 0;
     fixture.nmods = 0;
     fixture.ntemps = 3;
     for (int i = 0; i < fixture.ntemps; i++) {
@@ -4207,6 +4772,28 @@ static void verify_wifi(void)
     snapshot("10-wifi-input-limits");
     wifi_click("关闭");
     assert(!strcmp(lv_label_get_text(password_input), "口令"));
+
+    /* 审计 B32：密排扫描列表不能按屏裁 —— 行跟着结果建（上限 FNOS_AP_MAX），
+       超过一屏时提示给真实条数，滚动可达末行。 */
+    wifi_click("Demo");                       /* 顶栏 → 配网卡扫描页 */
+    vtick_advance(500); lv_timer_handler();    /* 让开卡时的 scan_request 先重置替身 */
+    for (int i = 0; i < 20; i++) {
+        snprintf(s_wifi_aps[i].ssid, sizeof s_wifi_aps[i].ssid,
+                 "Net%02d-Corporate-Office-%d", i, i);
+        s_wifi_aps[i].rssi   = (int8_t)(-40 - 2 * i);
+        s_wifi_aps[i].secure = (i % 3) != 0;
+    }
+    s_wifi_ap_n = 20;
+    vtick_advance(500); lv_timer_handler();
+    assert(visible_text_containing(lv_screen_active(), "共 20 个"));
+    lv_obj_t *dense_last = any_text(lv_screen_active(), "Net19-Corporate-Office-19");
+    assert(dense_last);                        /* 第 20 行真的建出来了，不是只画 7 行 */
+    lv_obj_scroll_to_view_recursive(dense_last, LV_ANIM_OFF);
+    lv_obj_update_layout(lv_screen_active());
+    assert(visible_text(lv_screen_active(), "Net19-Corporate-Office-19"));  /* 滚到底看得见 */
+    snapshot("10-wifi-dense");
+    wifi_click("关闭");
+    wifi_stub_reset();
 }
 
 /* First-entry keypad checks must not repair clipping by scrolling to a key. */
@@ -5523,6 +6110,121 @@ static void record_number_stream(FILE *timeline)
     lv_obj_delete(bar); lv_obj_delete(arc);
 }
 
+/* The reference is native LVGL text. Pixel equality checks value and baseline together. */
+static void assert_reading_pixels(lv_obj_t *reading, lv_obj_t *reference)
+{
+    lv_area_t a,b;
+    lv_obj_get_coords(reading,&a); lv_obj_get_coords(reference,&b);
+    assert(lv_area_get_width(&a)==lv_area_get_width(&b) && lv_area_get_height(&a)==lv_area_get_height(&b));
+    for (int y=0;y<lv_area_get_height(&a);y++) {
+        if (memcmp(&s_frame[(a.y1+y)*s_scr_w+a.x1],&s_frame[(b.y1+y)*s_scr_w+b.x1],
+                   lv_area_get_width(&a)*sizeof *s_frame)) {
+            fprintf(stderr,"reading target=%s expected=%s at tick=%u row=%d\n",
+                    lv_label_get_text(reading),lv_label_get_text(reference),(unsigned)lv_tick_get(),y);
+            assert(false && "reading must be native text at the expected baseline");
+        }
+    }
+}
+
+static void check_numeric_pixels(lv_obj_t *root, const char *from, const char *to)
+{
+    if (UK_NUMBER_REDUCED || UK_NUMBER_MS<480) return;
+    lv_obj_t *reading=uk_label(root,UK_FONT_NUM_44,UK_T1,from);
+    lv_obj_t *reference=uk_label(root,UK_FONT_NUM_44,UK_T1,from);
+    lv_obj_set_width(reading,360);
+    lv_obj_set_width(reference,360);
+    if (strstr(to,"MB/s")) {
+        lv_obj_set_style_text_align(reading,LV_TEXT_ALIGN_RIGHT,0);
+        lv_obj_set_style_text_align(reference,LV_TEXT_ALIGN_RIGHT,0);
+    }
+    lv_obj_update_layout(root);
+    uk_number_set_text(reading,from,false);
+    lv_anim_refr_now();
+    uk_number_set_text(reading,to,true);
+    /* Every rendered frame, not just the old 96 ms checkpoints, must show elapsed-time progress. */
+    for (unsigned elapsed=0;elapsed<=480;elapsed+=16) {
+        if (elapsed) { vtick_advance(16); lv_anim_refr_now(); }
+        unsigned t=elapsed;
+        double value=atof(from)+(atof(to)-atof(from))*t/480.0;
+        char expected[48];
+        if (!t || t==480) snprintf(expected,sizeof expected,"%s",t ? to : from);
+        else if (strchr(to,'%')) snprintf(expected,sizeof expected,strchr(to,'.') ? "%.1f%%" : "%.0f%%",value);
+        else if (strstr(to,"MB/s")) snprintf(expected,sizeof expected,"%.2f MB/s",value);
+        else snprintf(expected,sizeof expected,"%.0f",value);
+        lv_label_set_text(reference,expected); lv_refr_now(lv_display_get_default());
+        assert_reading_pixels(reading,reference);
+    }
+    lv_obj_delete(reading); lv_obj_delete(reference);
+}
+
+static void check_rate_downshift_pixels(lv_obj_t *root)
+{
+    if (UK_NUMBER_REDUCED || UK_NUMBER_MS < 480) return;
+    lv_obj_t *reading = uk_label(root, UK_FONT_NUM_32, UK_T1, "1.04");
+    lv_obj_t *reference = uk_label(root, UK_FONT_NUM_32, UK_T1, "1065");
+    lv_obj_t *unit = lv_label_create(root);
+    lv_obj_set_width(reading, 95);
+    lv_obj_set_width(reference, 95);
+    lv_obj_set_style_text_align(reading, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_set_style_text_align(reference, LV_TEXT_ALIGN_RIGHT, 0);
+    uk_number_set_reading(reading, unit, "1.04", "MB/s", false);
+    lv_obj_update_layout(root);
+    uk_number_set_reading(reading, unit, "850.0", "KB/s", true);
+    lv_refr_now(NULL);
+    assert_reading_pixels(reading, reference);
+    vtick_advance(192); lv_anim_refr_now();
+    uk_number_set_text(reference, "979.0", false);
+    lv_refr_now(NULL);
+    assert_reading_pixels(reading, reference);
+    uk_number_set_reading(reading, unit, "66.0", "GB/s", false);
+    uk_number_set_reading(reading, unit, "4.5", "KB/s", true);
+    uk_number_set_text(reference, "4.5", false);
+    lv_refr_now(NULL);
+    assert_reading_pixels(reading, reference);
+    lv_obj_delete(reading); lv_obj_delete(reference); lv_obj_delete(unit);
+}
+
+/* A one-count sample gets a fully readable glyph within 100 ms. */
+static void check_single_rate_sample(lv_obj_t *root)
+{
+    if (UK_NUMBER_REDUCED || !UK_NUMBER_MS) return;
+    lv_obj_t *reading=uk_label(root,UK_FONT_NUM_32,UK_T1,"12.3");
+    lv_obj_t *unit=uk_label(root,UK_FONT_NUM_32,UK_T1,"MB/s");
+    lv_obj_t *target=uk_label(root,UK_FONT_NUM_32,UK_T1,"12.4");
+    lv_obj_set_width(reading,160); lv_obj_set_width(target,160);
+    lv_obj_update_layout(root);
+    uk_number_set_reading(reading,unit,"12.4","MB/s",true);
+    lv_refr_now(lv_display_get_default());
+    vtick_advance(96); lv_anim_refr_now(); lv_refr_now(lv_display_get_default());
+    assert_reading_pixels(reading,target);
+    lv_obj_delete(reading); lv_obj_delete(unit); lv_obj_delete(target);
+}
+
+/* The overview publishes a rate with adaptive precision and a separate unit label. */
+static void check_rate_reversal(lv_obj_t *root)
+{
+    if (UK_NUMBER_REDUCED || UK_NUMBER_MS<480) return;
+    lv_obj_t *reading=uk_label(root,UK_FONT_NUM_32,UK_T1,"0.63");
+    lv_obj_t *unit=uk_label(root,UK_FONT_NUM_32,UK_T1,"MB/s");
+    lv_obj_t *reference=uk_label(root,UK_FONT_NUM_32,UK_T1,"0.63");
+    lv_obj_set_width(reading,160); lv_obj_set_width(reference,160);
+    uk_number_set_reading(reading,unit,"3.3","MB/s",true);
+    lv_refr_now(lv_display_get_default());
+    vtick_advance(192); lv_anim_refr_now(); lv_refr_now(lv_display_get_default());
+    lv_label_set_text(reference,"1.70"); lv_refr_now(lv_display_get_default());
+    assert_reading_pixels(reading,reference);
+    uk_number_set_reading(reading,unit,"0.19","MB/s",true);
+    lv_refr_now(lv_display_get_default()); assert_reading_pixels(reading,reference);
+    vtick_advance(96); lv_anim_refr_now();
+    lv_label_set_text(reference,"1.40"); lv_refr_now(lv_display_get_default());
+    assert_reading_pixels(reading,reference);
+    vtick_advance(500); lv_anim_refr_now(); lv_refr_now(lv_display_get_default());
+    lv_label_set_text(reference,"0.19"); lv_refr_now(lv_display_get_default());
+    assert_reading_pixels(reading,reference);
+    assert(!strcmp(lv_label_get_text(unit),"MB/s"));
+    lv_obj_delete(reading); lv_obj_delete(reference); lv_obj_delete(unit);
+}
+
 /* Render the actual numeric widget with a deterministic LVGL clock. */
 static void record_numbers(void)
 {
@@ -5533,8 +6235,27 @@ static void record_numbers(void)
     lv_obj_set_flex_align(root,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_row(root,UK_S4,0);
     uk_number_selfcheck(root);
-    const char *initial[]={"65%","69%","99","43.9", "9.9 MB/s", "01:59"};
-    const char *next[]={"66%","70%","100","44.0", "10.0 MB/s", "02:00"};
+    const lv_font_t *metric_fonts[]={UK_FONT_NUM_20,UK_FONT_NUM_32,UK_FONT_NUM_44};
+    for (unsigned f=0;f<sizeof metric_fonts/sizeof *metric_fonts;f++) {
+        const lv_font_t *font=metric_fonts[f];
+        unsigned width=lv_font_get_glyph_width(font,'0',0);
+        for (int ch='0';ch<='9';ch++)
+            for (int next='0';next<='9';next++)
+                assert(lv_font_get_glyph_width(font,ch,next)==width);
+    }
+    check_single_rate_sample(root);
+    check_rate_downshift_pixels(root);
+    check_numeric_pixels(root,"90","110");
+    check_rate_reversal(root);
+    check_numeric_pixels(root,"0.55 MB/s","1.4 MB/s");
+    check_numeric_pixels(root,"0.63 MB/s","3.3 MB/s");
+    check_numeric_pixels(root,"3.3 MB/s","0.44 MB/s");
+    check_numeric_pixels(root,"30%","50%");
+    check_numeric_pixels(root,"30.0%","50.0%");
+    check_numeric_pixels(root,"9","101");
+    check_numeric_pixels(root,"101","9");
+    const char *initial[]={"30%","9","99","43.9", "9.9 MB/s", "01:59"};
+    const char *next[]={"50%","100","100","44.0", "10.0 MB/s", "02:00"};
     lv_obj_t *labels[sizeof initial/sizeof initial[0]];
     for (unsigned i=0;i<sizeof labels/sizeof labels[0];i++) {
         labels[i]=uk_label(root,UK_FONT_NUM_44,UK_T1,initial[i]);
@@ -5560,12 +6281,12 @@ static void record_numbers(void)
     evidence_close(timeline, "numeric motion.csv");
     puts(UK_NUMBER_MS == 0 || UK_NUMBER_REDUCED ?
          "checks: in-place numeric replacements, stable origin, zero, missing and no glyph motion PASS" :
-         "checks: damped telemetry, meter/glyph velocity continuity, carry, repeat, missing, allocation and deletion PASS");
+         "checks: per-frame linear counts, stable baseline, rate precision, reversal, carry, repeat, missing, allocation and deletion PASS");
 }
 
 static void verify_chart_range_continuity(void);
 /* 数字变窄与单位阈值的前后帧：KPI 读数由 min_width 托住，同单位收窄时盒子不缩，
-   必须播字形动画；跨单位（1023 KB/s → 1.0 MB/s）按 ADR 0005 立即发布。 */
+   必须播字形动画；速率换单位时用新单位计数。 */
 static void record_narrowing(void)
 {
     FILE *timeline=number_timeline();
@@ -5673,6 +6394,8 @@ static void record_data_numbers(void)
         fnos_ui_motion_settle(); uk_anim_settle(lv_screen_active());
         unit_rows += verify_numeric_unit_positions(lv_screen_active());
         char name[64]; snprintf(name,sizeof name,"data-p%d-before",page); number_frame(timeline,name,page,"before");
+        /* Values below belong to a new source sample, not a re-read of the frozen fixture. */
+        s_motion_fixture.source_seq++; s_motion_fixture.source_ts_ms += 1000;
         s_motion_fixture.cpu.pct=page%2 ? 37 : 63;
         s_motion_fixture.cpu.load1+=.12f;
         s_motion_fixture.mem.pct=page%2 ? 52 : 67;
@@ -6130,6 +6853,7 @@ static void verify_trend_draw_budget(void)
 
 static void verify_chart_mapping(void)
 {
+    verify_live_curve_ramp();
     verify_chart_range_continuity();
     verify_trend_runtime_reduced();
     verify_attached_cursors();
@@ -6370,17 +7094,17 @@ static void verify_overview_number_masks(void)
     fixture.cpu.pct = fixture.mem.pct = 100;
     s_override_status = &fixture;
     fnos_ui_set_page(0);
-    for (int i = 0; i < 4; i++) regression_tick();
+    settle_readout_window();
     const char *titles[] = { "CPU", "内存" };
     lv_obj_t *labels[2];
     for (int i = 0; i < 2; i++) {
-        labels[i] = visible_text(overview_object(titles[i], &lv_obj_class), "100");
+        labels[i] = visible_text(overview_object(titles[i], &lv_obj_class), "100.0");
         assert(labels[i]);
     }
     const int percentages[] = {0, 9, 37, 99, 100};
     for (unsigned p = 0; p < sizeof percentages / sizeof percentages[0]; p++) {
         fixture.cpu.pct = fixture.mem.pct = percentages[p];
-        for (int settle = 0; settle < 4; settle++) regression_tick();
+        settle_readout_window();
         lv_refr_now(lv_display_get_default());
         for (int i = 0; i < 2; i++)
             assert_ring_reading_center(overview_object(titles[i], &lv_arc_class), labels[i]);
@@ -6660,6 +7384,10 @@ int main(int argc, char **argv)
     }
     if (getenv("PREVIEW_NUMBERS")) { record_numbers(); return preview_finish(); }
     fnos_ui_create();
+    if (getenv("PREVIEW_NET_GEOMETRY")) {
+        verify_net_geometry(getenv("PREVIEW_NET_GEOMETRY"));
+        return preview_finish();
+    }
     if (getenv("PREVIEW_REFRESH_WORK")) { verify_refresh_work(); return preview_finish(); }
     if (getenv("PREVIEW_DATA_MOTION")) {
         if (!strcmp(getenv("PREVIEW_DATA_MOTION"), "temperature")) verify_temperature_colors();
@@ -6670,6 +7398,8 @@ int main(int argc, char **argv)
         else if (!strcmp(getenv("PREVIEW_DATA_MOTION"), "reduced")) verify_runtime_reduced_motion(touch);
         else if (!strcmp(getenv("PREVIEW_DATA_MOTION"), "stream")) record_streaming();
         else if (!strcmp(getenv("PREVIEW_DATA_MOTION"), "motion-scroll-cost")) verify_motion_scroll_cost(touch);
+        else if (!strcmp(getenv("PREVIEW_DATA_MOTION"), "readout-slew")) verify_readout_slew();
+        else if (!strcmp(getenv("PREVIEW_DATA_MOTION"), "readouts")) verify_readout_window();
         else record_data_numbers();
         return preview_finish();
     }
@@ -6737,6 +7467,7 @@ int main(int argc, char **argv)
     verify_usage_colors();
     verify_temperature_colors();
     verify_module_freshness();
+    verify_readout_window();
 
     /* ── 夜间模式：一整套独立配色，预览从来没渲染过 ──
        run_state 会把四页都拍一遍，所以这里先量白天的对比度、再开夜间量一次。 */

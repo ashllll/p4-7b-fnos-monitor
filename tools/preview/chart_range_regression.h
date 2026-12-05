@@ -24,6 +24,29 @@ static void range_advance(uint32_t ms)
     lv_anim_refr_now();
 }
 
+/* A ramp has constant slope in data space and on the visible B-spline. */
+static void verify_live_curve_ramp(void)
+{
+    if (UK_NUMBER_REDUCED || uk_motion_reduced() || UK_TREND_FPS < 20 || UK_TREND_SCROLL_MS < 200) return;
+    lv_obj_t *chart = uk_trend_create(lv_screen_active(), 32, 1);
+    lv_obj_set_size(chart, 800, 400);
+    uk_trend_enable_flow(chart);
+    int window = LV_MIN(32, 2 * UK_FLOW_SMOOTH_SAMPLES - 1);
+    int end_value = 32 * 8 - 4 * (window - 1);
+    uk_trend_set_range(chart, end_value - 32, end_value + 32);
+    for (int i = 0; i < 32; i++) uk_trend_push(chart, 0, 8 * i, 0);
+    int y[5] = {range_cursor_y(chart)};
+    uk_trend_push(chart, 0, 32 * 8, 200);
+    for (int i = 1; i <= 4; i++) {
+        range_advance(50);
+        y[i] = range_cursor_y(chart);
+    }
+    fprintf(stderr, "live curve cursor at 50-ms intervals: %d %d %d %d %d\n", y[0], y[1], y[2], y[3], y[4]);
+    assert(y[0] - y[4] >= 40);
+    for (int i = 1; i < 4; i++) assert(abs(4*(y[i]-y[0]) - i*(y[4]-y[0])) <= 8);
+    lv_obj_delete(chart);
+}
+
 static void verify_chart_range_continuity(void)
 {
     /* Partial UI construction can leave a chart pointer null; trend helpers
@@ -45,6 +68,16 @@ static void verify_chart_range_continuity(void)
     for (int i = 0; i < 32; i++) uk_trend_push(chart, 0, 40, 0);
     lv_obj_update_layout(chart);
     int32_t before = range_cursor_y(chart), ymin, ymax;
+    lv_area_t area;
+    lv_obj_get_content_coords(chart, &area);
+    int y = area.y1+before, left = area.x1+80, right = area.x2-5;
+    uint16_t old_line = s_frame[y*s_scr_w+left], new_line = s_frame[y*s_scr_w+right];
+    uk_trend_reveal(chart);
+    lv_refr_now(lv_display_get_default());
+    assert(s_frame[y*s_scr_w+left] != old_line && s_frame[y*s_scr_w+right] == new_line);
+    range_advance(UK_REVEAL_MS+1);
+    lv_refr_now(lv_display_get_default());
+    assert(s_frame[y*s_scr_w+left] == old_line);
     s_range_announcements = 0;
     uk_trend_set_range(chart, 0, 100);
     assert(((lv_chart_t *)chart)->ymax[0] == 200 &&
