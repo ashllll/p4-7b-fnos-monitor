@@ -28,6 +28,7 @@ EXTRA_SOURCES = ["fnos_snapshot.c"]
 FUNCS = [
     # fnos_data.c：薄壳 + 历史回填
     "parse_status", "history_row_values", "history_alloc", "history_reset", "parse_history", "history_module_live", "commit_status", "fnos_data_hist_seq", "fnos_data_hist_read_ex", "fnos_data_hist_read",
+    "hist_backoff_us",                                   # 审计 Q11：历史回填失败退避纯函数（test_history_merge 钉序列）
     # fnos_snapshot.c：字符串 arena + 字段解析
     "snapshot_malloc", "owned_alloc",
     "fnos_status_create", "fnos_status_release", "fnos_status_copy", "fnos_status_text",

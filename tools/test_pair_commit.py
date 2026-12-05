@@ -20,7 +20,7 @@ def function(name):
     return SOURCE[match.start():end]
 
 pair = function('do_pair')
-start = pair.index('    /* 先取得发布锁')
+start = pair.index('    /* 审计 B27：NVS 写在锁外')
 # Execute production persistence/publication tail. HTTP/JSON/token acceptance is a separate contract.
 commit = 'static void commit_pair(fnos_pair_cfg_t *next) {\n'+pair[start:]
 http_start = pair.index('    int status = 0, len = 0;')
@@ -81,14 +81,14 @@ static void xSemaphoreGive(pthread_mutex_t *lock) {
     assert(held); held=false; assert(!pthread_mutex_unlock(lock));
 }
 static bool nvs_save(const fnos_pair_cfg_t *next) {
-    assert(held); saves++;
+    assert(!held); saves++;   /* B27：落盘必须发生在锁外 */
     atomic_store(&save_entered, true);
     while (block_save && !release_save) { }
     if (fail_save) return false;
     persisted=*next; return true;
 }
 static bool nvs_wipe(void) {
-    assert(held); wipes++;
+    assert(!held); wipes++;   /* B27：擦除同样在锁外 */
     if (fail_wipe) return false;
     memset(&persisted, 0, sizeof persisted); return true;
 }
@@ -119,11 +119,16 @@ int main(void) {
     assert(strstr(request_body, "123456") && !strstr(request_body, "654321"));
     reset(); s_cancel_requested=true; commit_pair(&next);
     assert(!saves && !wipes && s_generation==10 && s_provisioned && !held && view==FNOS_PAIR_PAIRING);
-    reset(); fail_take=true; commit_pair(&next); unchanged(); assert(!saves && !wipes);
-    reset(); s_lock=NULL; commit_pair(&next); unchanged(); assert(!saves); s_lock=&mutex;
+    // B27: save lands before the lock; lock failure leaves NVS persisted but memory unpublished (idempotent retry).
+    reset(); fail_take=true; commit_pair(&next);
+    assert(saves==1 && !strcmp(s_cfg.host, "old.invalid") && s_generation==10 && s_provisioned && !held && view==FNOS_PAIR_FAILED);
+    reset(); s_lock=NULL; commit_pair(&next);
+    assert(saves==1 && !strcmp(s_cfg.host, "old.invalid") && view==FNOS_PAIR_FAILED && !held); s_lock=&mutex;
     reset(); fail_save=true; commit_pair(&next); unchanged(); assert(saves == 1);
-    reset(); fail_take=true; do_forget(); unchanged(); assert(!wipes);
-    reset(); s_lock=NULL; do_forget(); unchanged(); assert(!wipes); s_lock=&mutex;
+    reset(); fail_take=true; do_forget();
+    assert(wipes==1 && !strcmp(s_cfg.host, "old.invalid") && s_provisioned && !held && view==FNOS_PAIR_FAILED);
+    reset(); s_lock=NULL; do_forget();
+    assert(wipes==1 && !strcmp(s_cfg.host, "old.invalid") && view==FNOS_PAIR_FAILED && !held); s_lock=&mutex;
     reset(); fail_wipe=true; do_forget(); unchanged(); assert(wipes == 1 && s_pend_port == 1234);
     reset(); commit_pair(&next);
     assert(!strcmp(s_cfg.host, "new.invalid") && !memcmp(&s_cfg, &persisted, sizeof s_cfg));
@@ -139,10 +144,11 @@ int main(void) {
     reset(); block_save=true; release_save=false; save_entered=false;
     pthread_t t; assert(!pthread_create(&t, NULL, writer, &next));
     while (!save_entered) { }
-    assert(pthread_mutex_trylock(&mutex) != 0); // no snapshot crosses persistence/publication window
+    assert(pthread_mutex_trylock(&mutex) == 0); // B27: getters stay live through the flash write
+    pthread_mutex_unlock(&mutex);
     release_save=true; assert(!pthread_join(t, NULL)); block_save=false;
     assert(!memcmp(&persisted, &s_cfg, sizeof s_cfg) && s_generation == 11);
-    puts("Pair commit/forget lock-before-NVS, storage failure, retry, generation, publication window PASS");
+    puts("Pair commit/forget NVS-outside-lock, cancel-before-save, storage failure, retry, generation, live getter window PASS");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='fnos-pair-commit-') as tmp:
@@ -151,8 +157,10 @@ with tempfile.TemporaryDirectory(prefix='fnos-pair-commit-') as tmp:
         negative = variant != "current"
         tested=commit
         if variant == "old_order":
-            # Restore the old persistence-before-lock order; NVS must detect missing ownership.
-            tested=tested.replace('    /* 先取得发布锁', '    nvs_save(next);\n    /* 先取得发布锁', 1)
+            # Restore the old lock-before-NVS order; the stub must detect persistence under the lock.
+            needle = '    if (!nvs_save(next)) {'
+            if needle not in tested: raise RuntimeError('missing save call anchor')
+            tested=tested.replace(needle, '    if (!s_lock || xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) return;\n'+needle, 1)
         tested_prefix = prefix.replace("s_pend_code", "s_code") if variant == "mailbox" else prefix
         path.write_text(PREAMBLE+exchange+tested+forget+tested_prefix+MAIN)
         subprocess.run(['cc','-std=c11','-pthread','-UNDEBUG','-fsanitize=address,undefined','-g',

@@ -123,6 +123,10 @@ int main(int argc,char **argv) {
   assert(parse_history("{\"rows\":[[1700000001,1,1,1,1],[1700000002,2,2,2,2],[1700000003,3,3,3,3]]}"));
   assert(fnos_data_hist_read_ex(0,out,FNOS_HIST_MAX,&next,&reset)==FNOS_HIST_MAX && reset);
   assert(out[0].cpu==2 && out[1].cpu==3 && out[2].cpu==100 && out[FNOS_HIST_MAX-1].cpu==100+FNOS_HIST_MAX-3);
+ } else if(!strcmp(argv[1],"hist-backoff")) {
+  /* 审计 Q11：失败退避 1s→2→4→8→16→32→60 封顶；成功复位由 poll_task 走 1s 起点 */
+  int64_t d=1000*1000; const int64_t want[]={2,4,8,16,32,60,60};
+  for(int i=0;i<7;i++){d=hist_backoff_us(d);assert(d==want[i]*1000*1000);}
  } else if(!strcmp(argv[1],"lock")) {
   s_lock=0;assert(fnos_data_hist_seq()==-1);next=7;reset=true;
   assert(fnos_data_hist_read_ex(7,out,4,&next,&reset)==0 && next==7 && !reset);
@@ -165,7 +169,7 @@ static void ui_history_tick(void) {
   cmd=['cc','-std=c11','-pthread','-fsanitize=address,undefined,float-cast-overflow','-fno-sanitize-recover=all','-g','-I'+str(ROOT/'build/config'),'-I'+str(ROOT/'components/fnos_monitor'),'-I'+str(cj),str(p/'test.c'),str(cj/'cJSON.c'),'-lm','-o',str(p/'test')]
   subprocess.run(cmd,check=True,capture_output=True)
   env=dict(os.environ,ASAN_OPTIONS='detect_leaks=0')
-  for case in ('source-clock','quality','temperature','interval','ui','merge','reset','full','unknown-time','bad-order','capacity','lock','concurrent'):
+  for case in ('source-clock','quality','temperature','interval','ui','merge','reset','full','unknown-time','bad-order','capacity','hist-backoff','lock','concurrent'):
    result=subprocess.run([str(p/'test'),case],capture_output=True,env=env,timeout=20)
    assert result.returncode==0,(case,result.stderr)
   # Fault only this allocation function; leave parser and snapshot allocations real.

@@ -57,6 +57,7 @@ static int s_ap_n;
 static atomic_bool s_scan_busy;
 static atomic_bool s_scan_failed;
 static atomic_bool s_scan_want;       // 界面请求扫描 → service() 里真正发起
+static int64_t s_scan_started_us;      // scan_begin 时刻，SCAN_DONE 丢失时的超时兜底基准（审计 B28）
 static atomic_bool s_scan_done;       // 事件任务收到 SCAN_DONE → service() 里取结果
 
 static int ap_cmp_rssi(const void *a, const void *b) {
@@ -506,15 +507,8 @@ static void apply_pending_credentials(void)
     }
     portENTER_CRITICAL(&s_cfg_mux);
     bool current = generation == s_submit_generation;
-    if (current) {
-        snprintf(s_ssid, sizeof s_ssid, "%s", ssid);
-        s_reason[0] = 0;
-        s_configured = true;
-        s_retry_due_us = 0;
-    }
     portEXIT_CRITICAL(&s_cfg_mux);
-    if (!current) { memset(pass, 0, sizeof pass); return; }
-    s_wifi_retry_count = 0;
+    if (!current) { memset(pass, 0, sizeof pass); memset(ssid, 0, sizeof ssid); return; }
     wifi_config_t cfg = { 0 };
     memcpy(cfg.sta.ssid, ssid, strnlen(ssid, sizeof cfg.sta.ssid));
     memcpy(cfg.sta.password, pass, strnlen(pass, sizeof cfg.sta.password));
@@ -522,16 +516,28 @@ static void apply_pending_credentials(void)
     memset(pass, 0, sizeof pass);
     esp_wifi_disconnect();
     if (esp_wifi_set_config(WIFI_IF_STA, &cfg) != ESP_OK) {
+        /* 审计 B05：驱动没接受就不发布内存态——NVS 已存新凭据，但界面仍显示旧 SSID，
+         * 并按提交失败如实报错，不再出现「显示已切新配置、驱动还是旧的」的错位。 */
         submit_failure(generation, "连接失败（信号太弱？）");
         memset(&cfg, 0, sizeof cfg);
+        memset(ssid, 0, sizeof ssid);
         return;
     }
     memset(&cfg, 0, sizeof cfg);
     portENTER_CRITICAL(&s_cfg_mux);
     current = generation == s_submit_generation;
-    if (current) s_submit_applied_generation = generation;
+    if (current) {
+        snprintf(s_ssid, sizeof s_ssid, "%s", ssid);
+        s_reason[0] = 0;
+        s_configured = true;
+        s_retry_due_us = 0;
+        s_submit_applied_generation = generation;
+    }
     portEXIT_CRITICAL(&s_cfg_mux);
-    if (current && esp_wifi_connect() != ESP_OK) {
+    memset(ssid, 0, sizeof ssid);
+    if (!current) return;
+    s_wifi_retry_count = 0;
+    if (esp_wifi_connect() != ESP_OK) {
         submit_failure(generation, "连接失败（信号太弱？）");
         wifi_schedule_retry();
     }
@@ -572,6 +578,7 @@ static void scan_begin(void) {
     cfg.scan_type = WIFI_SCAN_TYPE_ACTIVE;      // 主动扫描：结果全、快；代价是稍微费点电
     s_scan_failed = false;
     s_scan_busy = true;
+    s_scan_started_us = esp_timer_get_time();
     esp_err_t err = esp_wifi_scan_start(&cfg, false);   // false = 异步，扫完发 SCAN_DONE
     if (err != ESP_OK) {
         s_scan_busy = false;
@@ -692,6 +699,13 @@ void fnos_net_service(void) {
     if (retry_due) s_retry_due_us = 0;
     portEXIT_CRITICAL(&s_cfg_mux);
     if (retry_due && !s_online && s_configured) s_connect_wanted = true;
+    if (s_scan_busy && now_us - s_scan_started_us > 20 * 1000 * 1000) {
+        /* 审计 B28：SCAN_DONE 事件丢了就永远停在 busy，配网页再也扫不动。
+         * 主动扫描实测秒级完成，20 s 没回音按失败解除，界面可重试。 */
+        s_scan_busy = false;
+        s_scan_failed = true;
+        ESP_LOGW(TAG, "scan timeout: no SCAN_DONE in 20s, clearing busy");
+    }
     if (s_wifi_inited && !s_scan_busy && atomic_exchange(&s_scan_want, false)) {
         scan_begin();
     }

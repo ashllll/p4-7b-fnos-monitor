@@ -556,6 +556,13 @@ static void note_failure(const char *why, int status_code, int http_ms)
 
 // ────────────────────────────── 轮询任务
 
+/* 审计 Q11：历史回填连续失败时的下一次退避（1s 起步 ×2，封顶 60s）。
+ * 纯函数便于主机测试钉住序列（tools/test_history_merge.py hist-backoff）。*/
+static int64_t hist_backoff_us(int64_t delay_us)
+{
+    return delay_us >= 30 * 1000 * 1000 ? 60 * 1000 * 1000 : delay_us * 2;
+}
+
 static void poll_task(void *arg)
 {
     (void)arg;
@@ -564,6 +571,7 @@ static void poll_task(void *arg)
     static EXT_RAM_BSS_ATTR fnos_status_t tmp;   // 解析暂存（PSRAM）
     bool hist_done = false;
     int64_t hist_next_us = 0;   // 失败后最早再试时刻；没有它每个轮询周期都会重发
+    int64_t hist_delay_us = 1000 * 1000;   // 审计 Q11：连续失败按 1s→60s 指数退避，成功即复位
     int backoff = 0;
     int log_div = 0;
 
@@ -584,6 +592,7 @@ static void poll_task(void *arg)
             history_reset();
             hist_done = false;
             hist_next_us = 0;
+            hist_delay_us = 1000 * 1000;
         }
         if (!fnos_net_online()) {
             mark_link_down();
@@ -607,7 +616,14 @@ static void poll_task(void *arg)
                 int hs = 0, hl = 0, hm = 0;
                 if (http_get(s_url_hist, &hbuf, &hcap, HIST_BUF_SIZE, &hs, &hl, &hm) && hs == 200)
                     hist_done = parse_history(hbuf);
-                if (!hist_done) hist_next_us = esp_timer_get_time() + 1000 * 1000;
+                if (hist_done) {
+                    hist_delay_us = 1000 * 1000;
+                } else {
+                    /* 审计 Q11：空 history/404/坏数据时不再每秒打一次，翻倍封顶 60s，
+                     * 等 NAS 侧恢复；历史回填只在首次会话内做一次，成功路径不受影响。 */
+                    hist_next_us = esp_timer_get_time() + hist_delay_us;
+                    hist_delay_us = hist_backoff_us(hist_delay_us);
+                }
                 free(hbuf);
             }
             if (++log_div >= 30) {          // 每 30 秒一条，够串口核对
