@@ -28,7 +28,7 @@ P0「来源/权限矩阵」的可执行版本：
   python3 fnos_collector.py --probe     # 按包用户视角逐项判定可读性
   python3 fnos_collector.py --sample    # 采样一次并打印快照
 可选环境变量：
-  FNAS_TOKEN   非空时要求 ?token= 或 X-Token 头匹配（HTTP 层用，见 nas_companion_server.py）
+  FNAS_TOKEN   非空时要求 X-Token 头匹配（HTTP 层用，见 nas_companion_server.py）
   FNAS_NETIF   指定统计的网卡（默认自动：优先默认路由网卡）
   FNAS_VOLUMES 逗号分隔的挂载点白名单（默认自动发现）
 """
@@ -792,9 +792,10 @@ class Collector:
                 m = re.match(r"temp(\d+)_input$", f)
                 if not m:
                     continue
-                c = read_int(os.path.join(hp, f), -1) / 1000.0
-                if c <= 0:                   # 读不到 / 该通道没接传感器
+                raw = read_int(os.path.join(hp, f), None)
+                if raw is None:              # 只在读失败时跳过；负温和 0°C 是合法读数（审计 B12）
                     continue
+                c = raw / 1000.0
                 ch = read_text(os.path.join(hp, "temp%s_label" % m.group(1))).strip()
                 ch = re.sub(r"(?i)\s+temperature$", "", ch) or ("temp%s" % m.group(1))
                 chans.append((int(m.group(1)), ch, c))
