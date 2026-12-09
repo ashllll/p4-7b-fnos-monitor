@@ -353,7 +353,11 @@ static void set_number_text(lv_obj_t *obj, const char *text, bool animate, doubl
 {
     if (!obj) return;
     if (!text) text="";
-    if (lv_obj_get_class(obj)!=&number_class) { lv_label_set_text(obj,text); return; }
+    if (lv_obj_get_class(obj)!=&number_class) {
+        /* 普通文案占刷新的大多数；同文重设会重新分配文本并让对象整块重绘。 */
+        if (strcmp(lv_label_get_text(obj),text)) lv_label_set_text(obj,text);
+        return;
+    }
     number_label_t *n=(number_label_t *)obj;
     const char *old=lv_label_get_text(obj);
     const lv_font_t *font=lv_obj_get_style_text_font(obj,0);

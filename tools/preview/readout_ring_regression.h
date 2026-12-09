@@ -9,11 +9,15 @@ static void verify_readout_ring(void)
     for (int i = 1; i <= n; i++) {
         s.source_seq = i;
         s.source_ts_ms = 1000 + i * 1000;
+        s.source_ts = 1700000000 + i;
         s.recv_ms = s.source_ts_ms;
-        int slot = fnos_readout_accept(&r, &s, false, (float)i, 2.0f * i, 3.0f * i);
+        fnos_sample_t sample = { .cpu=(float)i, .mem=4.0f*i, .rx_kbs=2.0f*i,
+                                 .tx_kbs=3.0f*i, .temp_max=5.0f*i };
+        int slot = fnos_readout_accept(&r, &s, false, &sample);
         assert(slot == (i - 1) % FNOS_HIST_MAX);
     }
-    assert(fnos_readout_accept(&r, &s, false, 99, 99, 99) == -1);   /* same sample published twice */
+    fnos_sample_t dup = { .cpu=99, .rx_kbs=99, .tx_kbs=99 };
+    assert(fnos_readout_accept(&r, &s, false, &dup) == -1);   /* same sample published twice */
     fnos_readings_t v = fnos_readout_readings(&r.window);
     double sum = 0;
     for (int i = 0; i < k; i++) sum += n - i;
@@ -23,4 +27,7 @@ static void verify_readout_ring(void)
     assert(fabs(v.tx - 3 * mean) < 1e-3);
     assert(v.interval_ms == 1000);
     assert(r.window.count == FNOS_HIST_MAX);
+    int last = (n - 1) % FNOS_HIST_MAX;
+    assert(r.window.mem[last] == 4.0f * n && r.window.temp_max[last] == 5.0f * n);
+    assert(r.window.ts[last] == 1700000000 + n);   /* history fields travel with their slot */
 }

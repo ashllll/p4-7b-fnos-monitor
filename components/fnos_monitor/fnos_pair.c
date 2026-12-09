@@ -243,36 +243,22 @@ static bool pair_cancelled(void)
     return cancelled;
 }
 
-// 内部状态 → 呈现步骤；"忙"的合并在这一处，调用方不必再推。
-static fnos_pair_step_t pair_step(fnos_pair_state_t state)
+// 调用方持状态锁：步骤、可接受输入与建议都由状态/原因投影，调用方不再自行推导。
+static void view_project_locked(void)
 {
-    switch (state) {
-    case FNOS_PAIR_FETCHING:
-    case FNOS_PAIR_PAIRING:    return FNOS_PAIR_STEP_BUSY;
-    case FNOS_PAIR_CONFIRM:    return FNOS_PAIR_STEP_CONFIRM;
-    case FNOS_PAIR_PROVISIONED:return FNOS_PAIR_STEP_DONE;
-    case FNOS_PAIR_FAILED:     return FNOS_PAIR_STEP_FAILED;
-    default:                   return FNOS_PAIR_STEP_ENTER_CODE;
-    }
+    s_view.step = fnos_pair_step_of(s_view.state);
+    s_view.accepts = fnos_pair_step_accepts(s_view.step, s_provisioned);
+    snprintf(s_view.advice, sizeof(s_view.advice), "%s", fnos_pair_advice_for(s_view.fault));
 }
 
 // 调用方持状态锁；请求入队时也发布可达的忙状态与同源提示。
-static void set_view_locked(fnos_pair_state_t state, const char *msg)
+static void set_view_locked_fault(fnos_pair_state_t state, const char *msg,
+                                  fnos_pair_fault_t fault)
 {
     s_view.state = state;
-    s_view.step = pair_step(state);
+    s_view.fault = fault;
     snprintf(s_view.msg, sizeof(s_view.msg), "%s", msg ? msg : "");
-    /* 失败时该怎么办。按本模块自己写的失败原因分派 —— 别让 UI 去 strstr 认字。
-       "写入/存储器" 与 "内存/装不下" 覆盖了本文件里全部资源类失败文案。 */
-    s_view.advice[0] = 0;
-    if (state == FNOS_PAIR_FAILED && msg && *msg) {
-        if (strstr(msg, "NVS") || strstr(msg, "写入") || strstr(msg, "存储器"))
-            snprintf(s_view.advice, sizeof(s_view.advice),
-                     "本地保存失败：重启设备并检查存储，再重新配对");
-        else if (strstr(msg, "内存") || strstr(msg, "装不下"))
-            snprintf(s_view.advice, sizeof(s_view.advice),
-                     "本地资源不足：重启设备；证书过长请在 NAS 更换后重试");
-    }
+    view_project_locked();
     /* 重启之后 s_pend_fp 是空的，但 NVS 里的 s_cfg.fingerprint 还在 —— 不回落到它，
        "证书指纹"卡片在已配对态就只剩一个标题和一个地址（实机取样如此）。 */
     snprintf(s_view.fingerprint, sizeof(s_view.fingerprint), "%s",
@@ -284,12 +270,22 @@ static void set_view_locked(fnos_pair_state_t state, const char *msg)
     s_view.tls = s_cfg.tls;
 }
 
-static void set_view(fnos_pair_state_t state, const char *msg)
+static void set_view_locked(fnos_pair_state_t state, const char *msg)
+{
+    set_view_locked_fault(state, msg, FNOS_PAIR_FAULT_NONE);
+}
+
+static void set_view_fault(fnos_pair_state_t state, const char *msg, fnos_pair_fault_t fault)
 {
     if (state == FNOS_PAIR_FAILED) pending_clear();
     if (xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) return;
-    set_view_locked(state, msg);
+    set_view_locked_fault(state, msg, fault);
     xSemaphoreGive(s_lock);
+}
+
+static void set_view(fnos_pair_state_t state, const char *msg)
+{
+    set_view_fault(state, msg, FNOS_PAIR_FAULT_NONE);
 }
 
 // 文件级静态：esp_http_client 不复制 cert_pem，句柄活着期间指针必须有效
@@ -707,7 +703,7 @@ static void do_fetch(const char *code)
         rx = malloc(RX_MAX);
     }
     if (!rx) {
-        set_view(FNOS_PAIR_FAILED, "内存不足，取不到证书");
+        set_view_fault(FNOS_PAIR_FAILED, "内存不足，取不到证书", FNOS_PAIR_FAULT_RESOURCE);
         return;
     }
 
@@ -789,7 +785,7 @@ static void do_fetch(const char *code)
     }
     if (strlen(pem) >= sizeof(s_pend_pem)) {
         cJSON_Delete(root);
-        set_view(FNOS_PAIR_FAILED, "证书太长，装不下");
+        set_view_fault(FNOS_PAIR_FAILED, "证书太长，装不下", FNOS_PAIR_FAULT_RESOURCE);
         return;
     }
     snprintf(s_pend_pem, sizeof(s_pend_pem), "%s", pem);
@@ -838,7 +834,7 @@ static void do_pair(void)
         rx = malloc(2048);
     }
     if (!rx) {
-        set_view(FNOS_PAIR_FAILED, "内存不足，配对没发出去");
+        set_view_fault(FNOS_PAIR_FAILED, "内存不足，配对没发出去", FNOS_PAIR_FAULT_RESOURCE);
         return;
     }
 
@@ -914,7 +910,7 @@ static void do_pair(void)
     if (!accept) {
         cJSON_Delete(root);
         free(rx);
-        set_view(FNOS_PAIR_FAILED, "配对失败：NAS 发的令牌超出本机长度上限");
+        set_view_fault(FNOS_PAIR_FAILED, "配对失败：NAS 发的令牌超出本机长度上限", FNOS_PAIR_FAULT_TOKEN);
         return;
     }
 
@@ -942,12 +938,12 @@ static void do_pair(void)
                    落盘这几百毫秒里才到达的取消由锁内复检拦下：那种情况下
                    NVS 已有凭据而内存未发布，重试配对写同一份，无碍。 */
     if (!nvs_save(next)) {
-        set_view(FNOS_PAIR_FAILED, "证书已获取，但写入本地存储器失败");
+        set_view_fault(FNOS_PAIR_FAILED, "证书已获取，但写入本地存储器失败", FNOS_PAIR_FAULT_STORAGE);
         return;
     }
     if (!s_lock || xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) {
         ESP_LOGE(TAG, "pair commit lock unavailable after NVS save");
-        set_view(FNOS_PAIR_FAILED, "配对失败，请重试");
+        set_view_fault(FNOS_PAIR_FAILED, "配对失败，请重试", FNOS_PAIR_FAULT_STORAGE);
         return;
     }
     if (s_cancel_requested) {
@@ -971,12 +967,12 @@ static void do_forget(void)
     /* 审计 B27：同 do_pair_commit，nvs_wipe 挪到锁外；wipe 幂等，
        发布前失败再点一次清除即可。 */
     if (!nvs_wipe()) {
-        set_view(FNOS_PAIR_FAILED, "清除配对失败（NVS 写入错误），请重试");
+        set_view_fault(FNOS_PAIR_FAILED, "清除配对失败（NVS 写入错误），请重试", FNOS_PAIR_FAULT_STORAGE);
         return;
     }
     if (!s_lock || xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) {
         ESP_LOGE(TAG, "pair erase lock unavailable after NVS wipe");
-        set_view(FNOS_PAIR_FAILED, "清除配对失败，请重试");
+        set_view_fault(FNOS_PAIR_FAILED, "清除配对失败，请重试", FNOS_PAIR_FAULT_STORAGE);
         return;
     }
     memset(&s_cfg, 0, sizeof(s_cfg));
@@ -1098,7 +1094,8 @@ void fnos_pair_init(void)
         snprintf(s_view.msg, sizeof(s_view.msg), "%s",
                  !loaded ? "配对失败，请重试" :
                  (s_provisioned ? "已配对" : "未配对：用编译期默认地址"));
-        s_view.step = pair_step(s_view.state);
+        s_view.fault = loaded ? FNOS_PAIR_FAULT_NONE : FNOS_PAIR_FAULT_STORAGE;
+        view_project_locked();
         snprintf(s_view.host, sizeof(s_view.host), "%s", s_cfg.host);
         s_view.port = s_cfg.port;
         s_view.tls = s_cfg.tls;
@@ -1175,6 +1172,7 @@ void fnos_pair_view(fnos_pair_view_t *out)
         memset(out, 0, sizeof(*out));
         out->state = FNOS_PAIR_FAILED;
         out->step = FNOS_PAIR_STEP_FAILED;
+        out->accepts = fnos_pair_step_accepts(out->step, false);
     }
 }
 
@@ -1247,7 +1245,8 @@ void fnos_pair_confirm(bool accept)
     s_accept = accept;
     s_act = ACT_CONFIRM;
     s_view.state = accept ? FNOS_PAIR_PAIRING : FNOS_PAIR_UNPROVISIONED;
-    s_view.step = pair_step(s_view.state);
+    s_view.fault = FNOS_PAIR_FAULT_NONE;
+    view_project_locked();
     xSemaphoreGive(s_lock);
     xTaskNotifyGive(s_task);
 }

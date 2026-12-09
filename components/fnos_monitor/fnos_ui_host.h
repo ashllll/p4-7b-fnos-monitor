@@ -1,7 +1,7 @@
 #pragma once
-// 主机预览与测量台架的工装接口：固件里的调用者是零，所以它不跟界面真身住一间。
+// 主机预览、测量台架与串口诊断的工装接口：固件业务不调用，所以它不跟界面真身住一间。
 // 界面真身（生命周期、翻页、夜间、截图、失败原因）在 fnos_ui.h；这里只有
-// "让主机工具能读到界面内部几何"的那几个只读探针与自描述。
+// "让主机工具/串口读到界面内部几何"的只读探针、自描述与帧表输出。
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -28,6 +28,9 @@ void fnos_ui_dump_card_map_fp(FILE *fp);
    的点，拿到对象就会有人在那里改 UI。生产代码不调。 */
 bool fnos_ui_nav_center(int idx, int32_t *x, int32_t *y);
 bool fnos_ui_swipe_point(int dir, int32_t *x, int32_t *y);
+
+/* 串口 shot 的补充帧表：号码动效的逐帧目标值，只在 numbers 系列截图后打印。 */
+void fnos_ui_print_number_shot_times(void);
 
 #ifdef __cplusplus
 }

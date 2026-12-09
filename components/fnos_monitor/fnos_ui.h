@@ -47,7 +47,6 @@ void fnos_ui_request_temp_expand(int idx);
    为 NULL。它能在任意任务里调，但不能在 LVGL 任务里调（快照要等那一帧画完）。 */
 typedef enum { FNOS_SHOT_PAGE=1, FNOS_SHOT_CPU, FNOS_SHOT_RX, FNOS_SHOT_TX, FNOS_SHOT_TREND } fnos_shot_t;
 bool fnos_ui_shot_take(fnos_shot_t kind, const uint8_t **px, int *w, int *h, uint32_t timeout_ms);
-void fnos_ui_print_number_shot_times(void);
 /* 串口 'shot pair|detail' 用：0 = 配对卡，1 = 当前页第一行的实体详情。
    这两层覆盖物只能点开，板子上没有触摸自动化——不摊开就永远拍不到它们。 */
 void fnos_ui_request_overlay(int kind);

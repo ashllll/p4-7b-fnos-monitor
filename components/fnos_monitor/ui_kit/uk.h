@@ -57,10 +57,6 @@ bool uk_test_alloc_was_triggered(void);
 #define UK_CARD_GAP UK_S2
 #define UK_ITEM_GAP (lv_display_get_vertical_resolution(NULL) < UK_SCR_H ? UK_S1 : UK_S2)
 
-/* 12 栅格：一行之内的宽度份额。格子声明自己占几列，列距 = 卡片间距。
-   栅格只管"同排谁宽谁窄"，行高仍由内容决定（要等高用 uk_grid_equalize）。 */
-#define UK_GRID_COLS 12
-
 /* ── 骨架：页根 / 外壳 ─────────────────────────────────────────────── */
 /* 页根：满屏 flex column，底色 UK_BG。所有页面都从这里开始。 */
 lv_obj_t *uk_screen(void);
@@ -73,13 +69,6 @@ lv_obj_t *uk_shell(lv_obj_t *scr, lv_obj_t **out_rail, lv_obj_t **out_head, lv_o
 /* 内容区里的行容器：flex row、gap UK_S3、flex-grow 1（= kk_layout 的"一行卡片"）。
    grow 传 0 表示按内容自然高（表头/提示行）。 */
 lv_obj_t *uk_row_box(lv_obj_t *content, int32_t grow);
-
-/* 12 栅格的一行：列距 UK_CARD_GAP、行高按内容（grow>0 时吃满剩余高度）。
-   uk_grid_span() 让格子按"列数份额"分宽（flex grow 值即份额）；span<=0 视为 1。
-   uk_grid_equalize() 把一行里可见格子的高度统一成本行最高者（不改宽度）。 */
-lv_obj_t *uk_grid_row(lv_obj_t *parent, int32_t grow);
-void uk_grid_span(lv_obj_t *item, int32_t span);
-void uk_grid_equalize(lv_obj_t *row);
 
 /* ── 卡片 ─────────────────────────────────────────────────────────── */
 /* 卡片：flex column；返回卡片本身，body 用 uk_card_body()。
@@ -153,11 +142,10 @@ uk_row_t *uk_row_create(lv_obj_t *parent, bool with_led, bool with_bar);
    animate=false 立即发布全部读数并停止动效；true 仍遵守身份/单位与呈现门规则。 */
 void uk_row_set(uk_row_t *r, const char *l1, const char *l2,
                 const char *val, const char *unit, int32_t pct, uint32_t led_hex, bool animate);
-void uk_row_show(uk_row_t *r, bool show);   /* 显式显示/隐藏（不销毁）；清单适配不靠隐藏尾项。 */
 
 /* ── 自适应池（核心） ─────────────────────────────────────────────── */
 /* 池：横向 flex 换行；条目是池的直接子对象。
-   条目先全部挂到池上（uk_row_create/uk_pool_add），最后调 uk_pool_relayout()：
+   条目先全部挂到池上（uk_row_create），最后调 uk_pool_relayout()：
    按可用宽度、最小列宽和内容实测宽度决定初始列数；逐次量换行后的行高，
    尝试增加列数使一屏可容纳更多完整行。仍放不下时通过纵向滚动访问全部条目。
    data_fit 为保留兼容的参数，当前不参与裁剪；note_label 非 NULL 时显示 N / N。
@@ -165,14 +153,15 @@ void uk_row_show(uk_row_t *r, bool show);   /* 显式显示/隐藏（不销毁�
 void uk_pool_relayout(lv_obj_t *pool, int32_t min_col_w, bool data_fit, lv_obj_t *note_label);
 lv_obj_t *uk_pool_create(lv_obj_t *parent, int32_t min_col_w);
 void       uk_pool_stretch(lv_obj_t *pool, bool on);   /* 兼容旧调用；当前布局始终使用条目自然高度。 */
-void uk_pool_add(lv_obj_t *pool, lv_obj_t *child);
 int32_t uk_pool_shown(lv_obj_t *pool);
 int32_t uk_pool_cols(lv_obj_t *pool);
 /* Initial columns from resolved content widths, before fitting rows to height. */
 int32_t uk_pool_width_cols(lv_obj_t *pool);
 /* 这个池在 want 行以内会拿到的列数与行宽（want<=0 表示不按行数封顶）。
-   预测几何只有这一个入口：调用方别再自己拿池宽和列距算一遍。 */
+   预测几何只有这一个入口：调用方别再自己拿池宽和列距算一遍。纯查询，不改池状态。 */
 void uk_pool_measure(lv_obj_t *pool, int32_t want, int32_t *out_cols, int32_t *out_row_w);
+/* 预测列数相对上一次“显式检测”变了时返回 true（池记住上一次的值）；第一次返回 false。 */
+bool uk_pool_measure_changed(lv_obj_t *pool, int32_t want, int32_t *out_row_w);
 /* 预建池已按真实行数定好几何时，同步 uk 的列状态（只记状态，不动布局）。 */
 void uk_pool_note_cols(lv_obj_t *pool, int32_t cols);
 #ifdef FNOS_UI_TESTING
@@ -252,8 +241,6 @@ void uk_anim_pulse(lv_obj_t *obj, bool on);
 void uk_anim_fade(lv_obj_t *obj, lv_opa_t from, uint32_t ms, uint32_t delay_ms);
 /* 把子树里在飞的 opa 动画立刻落到终值（主机预览截"稳态帧"用；设备上不用调）。 */
 void uk_anim_settle(lv_obj_t *root);
-/* Draw panel outlines immediately; fill and content follow with a stagger. */
-void uk_anim_reveal(lv_obj_t *panel, uint32_t ms, uint32_t delay_ms);
 void uk_anim_reveal_settle(lv_obj_t *panel);
 /* 值条：原生补间（LV_ANIM_ON），时长取 UK_BAR_ANIM_MS —— 这个值必须在**建条时**
    写进 LV_STYLE_ANIM_DURATION（主题默认 0，不写就是一次到位），见 uk_theme.h。 */

@@ -134,16 +134,14 @@ def main():
 /* 抠出来的这几段会用到三个文件级静态：
      · s_nas_ts   —— parse_status 把 NAS 的挂钟时间记在这儿（adopt_nas_time() 用）
      · s_conn_err —— parse_status 把解析失败的原因记在这儿（只写不读）
-     · s_h_* / s_readout —— 历史回填的环形缓冲，parse_history 往里写
+     · s_readout —— 历史回填的环形缓冲（每格自带 mem/temp/ts），parse_history 往里写
    它们的值本身不参与解析，只是被赋值。缓冲尺寸照抄 fnos_data.h 的 FNOS_HIST_MAX。 */
 int64_t s_nas_ts;
 /* commit_status() 成功时会清零连续失败计数（note_failure() 里自增）。 */
 uint32_t s_consec_fail;
 char s_conn_err[24];
 fnos_readout_t s_readout;
-float s_h_mem[FNOS_HIST_MAX], s_h_temp[FNOS_HIST_MAX];
 int64_t s_seq;
-int64_t s_h_ts[FNOS_HIST_MAX];
 int64_t s_hist_reset_seq=-1;
 bool s_hist_backfilled;
 fnos_status_t s_status;

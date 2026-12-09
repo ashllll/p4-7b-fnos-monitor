@@ -6,7 +6,11 @@
 // 版面：顶栏 + 自适应内容视口 + 宽屏侧栏 / 窄屏顶部导航；六个业务页面与设备设置。
 #include "fnos_ui.h"
 #include "fnos_ui_host.h"
-#include <unistd.h>   /* usleep：截图等待睡在模块里，见 fnos_ui_shot_take */
+#include <unistd.h>   /* usleep：主机预览的截图等待，见 shot_wait_step */
+#ifdef ESP_PLATFORM
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#endif
 #include <stdlib.h>   /* getenv：仅用于主机侧自描述（KK_UI_CARDMAP） */
 
 #include <stdarg.h>
@@ -78,6 +82,7 @@ typedef struct {
 
 typedef struct {
     lv_obj_t *line, *name, *val;
+    int val_len;
 } temp_ch_t;
 
 /* 一个设备一个块；用户展开状态与稳定设备 ID 绑定，采样不改变布局。 */
@@ -3991,13 +3996,14 @@ static void pair_refresh(void)
         "以后每次采样都只认这张证书。\n\n"
         "指纹对不上就点「取消」——那说明中间可能有人在转发证书。";
 
-    bool show_code   = (stage == FNOS_PAIR_STEP_ENTER_CODE || stage == FNOS_PAIR_STEP_FAILED);
-    bool show_pad    = (stage == FNOS_PAIR_STEP_ENTER_CODE || stage == FNOS_PAIR_STEP_FAILED);
+    /* 控件只看 fnos_pair 给出的 accepts：哪些输入这一步收，模块说了算。 */
+    bool show_code   = (v.accepts & FNOS_PAIR_ACCEPT_CODE) != 0;
+    bool show_pad    = show_code;
     bool show_fp     = (stage == FNOS_PAIR_STEP_CONFIRM || stage == FNOS_PAIR_STEP_DONE);
     bool show_steps  = show_code;
-    bool show_note   = (stage == FNOS_PAIR_STEP_CONFIRM);
-    bool show_ok     = (stage == FNOS_PAIR_STEP_CONFIRM);
-    bool show_forget = (prov && stage != FNOS_PAIR_STEP_CONFIRM && stage != FNOS_PAIR_STEP_BUSY);
+    bool show_note   = (v.accepts & FNOS_PAIR_ACCEPT_CONFIRM) != 0;
+    bool show_ok     = show_note;
+    bool show_forget = (v.accepts & FNOS_PAIR_ACCEPT_FORGET) != 0;
 
     /* 显隐只需要动四个容器：flex 里"藏起来"和"不占地方"是一回事，但**只有容器
        藏了才算数** —— 栏本身还在就会继续分走宽度（左右两栏都是 grow 1），
@@ -4392,17 +4398,23 @@ static void temp_grid_relayout(temp_blk_t *b)
     if (cols < 1) cols = 1;
     if (cols > TEMP_GRID_MAX_COLS) cols = TEMP_GRID_MAX_COLS;
     int32_t cw = (w - (cols - 1) * UK_S2) / cols;
+    bool changed = false;
     for (int k = 0; k < b->made; k++) {
         lv_obj_t *line = b->channels[k].line;
-        if (line && lv_obj_is_valid(line) && lv_obj_get_width(line) != cw)
+        if (line && lv_obj_is_valid(line) && lv_obj_get_width(line) != cw) {
             lv_obj_set_width(line, cw);
+            changed = true;
+        }
     }
+    /* 格宽变了，通道名可能换行，块的内容高也就变了；让池重排重新量。 */
+    if (changed) s_p4_n = -1;
 }
 
 static void temp_ch_build(temp_blk_t *b, int k)
 {
     temp_ch_t *ch = &b->channels[k];
     ch->line = temp_line(b->grid, false);
+    ch->val_len = -1;
     ch->name = uk_label(ch->line, UK_TYPE_BODY, UK_T3, "");
     lv_obj_set_flex_grow(ch->name, 1);
     lv_label_set_long_mode(ch->name, LV_LABEL_LONG_MODE_WRAP);
@@ -4518,8 +4530,14 @@ static void temp_blk_fill(int i)
         const fnos_temp_t *t = &s_st.temps[g->first + k];
         if (k >= b->made) temp_ch_build(b, k);
         temp_ch_t *ch = &b->channels[k];
-        set_txt(ch->name, "%s", t->ch[0] ? t->ch : "温度");
-        (on ? set_num : set_txt)(ch->val, "%.1f", t->c);
+        const char *name = t->ch[0] ? t->ch : "温度";
+        if (strcmp(lv_label_get_text(ch->name), name)) s_p4_n = -1;
+        set_txt(ch->name, "%s", name);
+        /* 数值盒是 SIZE_CONTENT；位数变了会挤窄设备名，可能多折一行改块高。 */
+        char vbuf[16];
+        int vlen = snprintf(vbuf, sizeof vbuf, "%.1f", t->c);
+        if (vlen != ch->val_len) { ch->val_len = vlen; s_p4_n = -1; }
+        (on ? set_num : set_txt)(ch->val, "%s", vbuf);
         lv_obj_set_style_text_color(ch->val, uk_c(on ? uk_temp_color(t->c) : UK_T3), 0);
         show(ch->line, true);
     }
@@ -4554,7 +4572,6 @@ static uint32_t s_motion_recv0;
 static bool s_net_ready;               /* 壳齐、几何已结算 */
 static bool s_net_layout_pending;       /* 池已挂回卡片，还差一次 page2 结算 */
 static int32_t s_net_unbound = -1;      /* 已建壳、还没绑文本的行；建和量分两个 tick 做 */
-static int32_t s_net_cols;             /* 预建按实际行数预测的列数 */
 static int32_t s_net_col_w;            /* 预建行宽；空池算出的列宽只是上界 */
 static bool s_net_reflow;              /* 预测列数变过，settle 前用共享池布局收口 */
 static lv_obj_t *s_net_stage;          /* 预建母体：不激活的 screen，布局只算这棵子树 */
@@ -5392,25 +5409,40 @@ static void overview_style_color(lv_obj_t *obj, lv_style_prop_t prop, lv_color_t
 
 static void overview_layout(void)
 {
+    /* 数据每拍都变，几何只在视口、列数或最高行变化时变。三行重排是整页刷新里
+       最贵的一段，没有几何变化就别再拆一遍。 */
+    static struct { int32_t page_h, width, readable; uint32_t children; bool valid; } geo;
+    int32_t page_h = s_ui.page[0] ? lv_obj_get_height(s_ui.page[0]) : 0;
+    if (page_h <= 0) page_h = 476;
     if (s_ui.overview_volumes) {
         lv_obj_update_layout(s_ui.overview_volumes);
-        int32_t width = lv_obj_get_content_width(s_ui.overview_volumes);
+        const int32_t width = lv_obj_get_content_width(s_ui.overview_volumes);
+        const uint32_t children = lv_obj_get_child_count(s_ui.overview_volumes);
+        int32_t readable = uk_list_readable_min(s_ui.overview_volumes,
+                                                uk_list_promise(s_ui.overview_volumes));
+        if (geo.valid && geo.page_h == page_h && geo.width == width &&
+            geo.children == children && geo.readable == readable) return;
         int32_t gap = lv_obj_get_style_pad_column(s_ui.overview_volumes, 0);
         int32_t cols = LV_MAX(1, (width + gap) / (UK_LIST_MIN_WIDTH + gap));
         int32_t item_width = LV_MAX(0, (width - (cols - 1) * gap) / cols);
-        for (uint32_t i = 0; i < lv_obj_get_child_count(s_ui.overview_volumes); i++)
+        for (uint32_t i = 0; i < children; i++)
             lv_obj_set_width(lv_obj_get_child(s_ui.overview_volumes, i), item_width);
         lv_obj_update_layout(s_ui.overview_volumes);
-        int32_t readable = uk_list_readable_min(s_ui.overview_volumes,
-                                                uk_list_promise(s_ui.overview_volumes));
-        if (readable > 0) overview_style_num(s_ui.overview_volumes, LV_STYLE_MIN_HEIGHT, readable, 0);
+        readable = uk_list_readable_min(s_ui.overview_volumes,
+                                        uk_list_promise(s_ui.overview_volumes));
+        overview_style_num(s_ui.overview_volumes, LV_STYLE_MIN_HEIGHT, LV_MAX(0, readable), 0);
+        geo.width = width;
+        geo.children = children;
+        geo.readable = readable;
+    } else {
+        geo.width = 0;
+        geo.children = 0;
+        geo.readable = 0;
     }
     /* Layered rows, not three equal bands: the instruments own the top of the
      * page (a hero row), the history and comparison rows keep only the height
      * their content needs. The three heights always sum to the viewport, so no
      * card can slide under the dock. */
-    int32_t page_h = s_ui.page[0] ? lv_obj_get_height(s_ui.page[0]) : 0;
-    if (page_h <= 0) page_h = 476;
     const int32_t history_row = 113;   /* 两条宽趋势带：图表最小高度 + 旧历史脚注 */
     const int32_t index_row = 126;     /* 四张对比磁贴的内容高度 */
     int32_t hero_row = page_h - 2 * UK_CARD_GAP - history_row - index_row;
@@ -5447,6 +5479,8 @@ static void overview_layout(void)
     const int32_t tile_h = LV_MAX(76, (heights[0] - 53) / 2);
     for (unsigned t = 0; t < sizeof s_ui.status_tile / sizeof s_ui.status_tile[0]; t++)
         if (s_ui.status_tile[t]) lv_obj_set_height(s_ui.status_tile[t], tile_h);
+    geo.page_h = page_h;
+    geo.valid = true;
 }
 
 static void module_note(lv_obj_t *card, const fnos_status_t *st, const char *module);
@@ -5937,6 +5971,8 @@ static void refresh_shell(const fnos_status_t *st)
 typedef struct {
     void (*build)(lv_obj_t *page);
     void (*refresh)(const fnos_status_t *st, const health_summary_t *health);
+    void (*layout)(bool refreshed);       /* page-specific geometry after a refresh */
+    bool (*warm)(int count[3]);            /* cache key for pages_warm; false = not prewarmed */
 } page_ops_t;
 
 /* 两张历史图同一条规则：可读但过期时只淡出，不清范围。 */
@@ -5954,60 +5990,60 @@ static void refresh_p0(const fnos_status_t *st, const health_summary_t *health)
     const char *why = st->online ? NULL : link_reason(st);
     overview_refresh(st);
     if (!st->online) {
-    if (!st->ever_ok) {
-        /* 从未采到过：这不是"离线旧快照"，而是还在等首采。 */
-        set_txt(s_ui.overview_note, "%s", why ? why : "等待采集端首次采集");
-        set_num(s_ui.home_temp_value, "--");
-        set_txt(s_ui.home_temp_unit, "%s", "");
-        set_txt(s_ui.home_temp_name, "%s", "等待数据");
-    } else {
-        set_txt(s_ui.overview_note, "%s", why ? why : "离线，显示最后一次采集快照");
-        set_num(s_ui.home_temp_value, "--");
-        set_txt(s_ui.home_temp_unit, "%s", "");
-        set_txt(s_ui.home_temp_name, "%s", "离线 · 显示上次快照");
-    }
-    lv_obj_set_style_bg_color(s_ui.home_temp_dot, uk_c(UK_T3), 0);
-    lv_obj_set_style_text_color(s_ui.home_temp_value, uk_c(UK_T3), 0);
-    show(s_ui.overview_note, true);   /* 「离线/等待首采」必须露出来，不能被正常态收口规则吞掉 */
-    home_temp_note = true;
-    home_temp_long = true;
-    } else {
-    const temperature_summary_t temp = temperature_summary(st);
-    const float hottest = temp.c;
-    const bool have = temp.have, old_temp = !temp.live;
-    char sensor[64] = "CPU";
-    if (temp.sensor) {
-        const fnos_temp_t *t = temp.sensor;
-        snprintf(sensor, sizeof sensor, "%s%s%s", t->dn[0] ? t->dn : t->dev, t->ch[0] ? " · " : "", t->ch);
-    }
-    /* 磁贴脚注只在读数需要解释时出现：旧值 / 高温 / 没有温度。
-       正常态那行「最高 74.2°C · 容器不可用」既重复了上面的大字，又重复了
-       右侧设备状态卡；它还吃掉迷你趋势的最后 20px，趋势只剩 4px 高，
-       画出来像一条断掉的线。把常驻脚注收成异常态专线，趋势才拿得回高度。 */
-    const bool temp_note = !have || old_temp || hottest >= 80.0f;
-    home_temp_note = temp_note;
-    home_temp_long = !have;
-    if (!have) set_txt(s_ui.overview_note, "温度不可用 · 运行 %s", fmt_uptime(b, sizeof b, st->uptime_s));
-    else if (old_temp) set_txt(s_ui.overview_note, "温度旧值");
-    else if (hottest >= 80.0f) set_txt(s_ui.overview_note, "高温");
-    show(s_ui.overview_note, temp_note);
-    /* 首页"最热温度"磁贴：与上面同一次扫描，值按温度上色，点进去看全部通道。 */
-    if (have) {
-        (old_temp ? set_txt : set_num)(s_ui.home_temp_value, "%.1f", hottest);
-        set_txt(s_ui.home_temp_unit, "°C");
-        set_txt(s_ui.home_temp_name, "%s", sensor);
-        /* 读数与圆点同一严重度：P3 摘要行、P4 大字都用 uk_temp_color，
-           首页只有圆点变色会让同一个温度在两页显示成两种颜色。 */
-        const uint32_t hc = old_temp ? UK_T3 : uk_temp_color(hottest);
-        lv_obj_set_style_text_color(s_ui.home_temp_value, uk_c(hc), 0);
-        lv_obj_set_style_bg_color(s_ui.home_temp_dot, uk_c(hc), 0);
-    } else {
-        set_num(s_ui.home_temp_value, "--");
-        set_txt(s_ui.home_temp_unit, "%s", "");
-        set_txt(s_ui.home_temp_name, "%s", "温度不可用");
-        lv_obj_set_style_text_color(s_ui.home_temp_value, uk_c(UK_T3), 0);
+        if (!st->ever_ok) {
+            /* 从未采到过：这不是"离线旧快照"，而是还在等首采。 */
+            set_txt(s_ui.overview_note, "%s", why ? why : "等待采集端首次采集");
+            set_num(s_ui.home_temp_value, "--");
+            set_txt(s_ui.home_temp_unit, "%s", "");
+            set_txt(s_ui.home_temp_name, "%s", "等待数据");
+        } else {
+            set_txt(s_ui.overview_note, "%s", why ? why : "离线，显示最后一次采集快照");
+            set_num(s_ui.home_temp_value, "--");
+            set_txt(s_ui.home_temp_unit, "%s", "");
+            set_txt(s_ui.home_temp_name, "%s", "离线 · 显示上次快照");
+        }
         lv_obj_set_style_bg_color(s_ui.home_temp_dot, uk_c(UK_T3), 0);
-    }
+        lv_obj_set_style_text_color(s_ui.home_temp_value, uk_c(UK_T3), 0);
+        show(s_ui.overview_note, true);   /* 「离线/等待首采」必须露出来，不能被正常态收口规则吞掉 */
+        home_temp_note = true;
+        home_temp_long = true;
+    } else {
+        const temperature_summary_t temp = temperature_summary(st);
+        const float hottest = temp.c;
+        const bool have = temp.have, old_temp = !temp.live;
+        char sensor[64] = "CPU";
+        if (temp.sensor) {
+            const fnos_temp_t *t = temp.sensor;
+            snprintf(sensor, sizeof sensor, "%s%s%s", t->dn[0] ? t->dn : t->dev, t->ch[0] ? " · " : "", t->ch);
+        }
+        /* 磁贴脚注只在读数需要解释时出现：旧值 / 高温 / 没有温度。
+           正常态那行「最高 74.2°C · 容器不可用」既重复了上面的大字，又重复了
+           右侧设备状态卡；它还吃掉迷你趋势的最后 20px，趋势只剩 4px 高，
+           画出来像一条断掉的线。把常驻脚注收成异常态专线，趋势才拿得回高度。 */
+        const bool temp_note = !have || old_temp || hottest >= 80.0f;
+        home_temp_note = temp_note;
+        home_temp_long = !have;
+        if (!have) set_txt(s_ui.overview_note, "温度不可用 · 运行 %s", fmt_uptime(b, sizeof b, st->uptime_s));
+        else if (old_temp) set_txt(s_ui.overview_note, "温度旧值");
+        else if (hottest >= 80.0f) set_txt(s_ui.overview_note, "高温");
+        show(s_ui.overview_note, temp_note);
+        /* 首页"最热温度"磁贴：与上面同一次扫描，值按温度上色，点进去看全部通道。 */
+        if (have) {
+            (old_temp ? set_txt : set_num)(s_ui.home_temp_value, "%.1f", hottest);
+            set_txt(s_ui.home_temp_unit, "°C");
+            set_txt(s_ui.home_temp_name, "%s", sensor);
+            /* 读数与圆点同一严重度：P3 摘要行、P4 大字都用 uk_temp_color，
+               首页只有圆点变色会让同一个温度在两页显示成两种颜色。 */
+            const uint32_t hc = old_temp ? UK_T3 : uk_temp_color(hottest);
+            lv_obj_set_style_text_color(s_ui.home_temp_value, uk_c(hc), 0);
+            lv_obj_set_style_bg_color(s_ui.home_temp_dot, uk_c(hc), 0);
+        } else {
+            set_num(s_ui.home_temp_value, "--");
+            set_txt(s_ui.home_temp_unit, "%s", "");
+            set_txt(s_ui.home_temp_name, "%s", "温度不可用");
+            lv_obj_set_style_text_color(s_ui.home_temp_value, uk_c(UK_T3), 0);
+            lv_obj_set_style_bg_color(s_ui.home_temp_dot, uk_c(UK_T3), 0);
+        }
     }
     /* 短说明（高温/旧值）与传感器名共存一行；长说明（离线原因、温度不可用 + 运行时长）
        要两行，就把传感器名整行让出来。 */
@@ -6027,7 +6063,9 @@ static void refresh_p0(const fnos_status_t *st, const health_summary_t *health)
             (int32_t)LV_MIN((int64_t)INT32_MAX - 1, LV_MAX((int64_t)UK_TEMP_DANGER, (int64_t)peak + UK_S1)));
         bool available = overview_readable(st, "temps");
         show(s_ui.overview_temp_history, available && !home_temp_note);
-        lv_obj_set_style_opa(s_ui.overview_temp_history, overview_live(st, "temps") ? LV_OPA_COVER : LV_OPA_40, 0);
+        int32_t temp_opa = overview_live(st, "temps") ? LV_OPA_COVER : LV_OPA_40;
+        if (!local_i32_is(s_ui.overview_temp_history, LV_STYLE_OPA, temp_opa))
+            lv_obj_set_style_opa(s_ui.overview_temp_history, temp_opa, 0);
     }
     overview_layout(); /* Measure after every visibility/value update. */
 }
@@ -6072,35 +6110,35 @@ static void refresh_p1(const fnos_status_t *st, const health_summary_t *health)
     int nvol = overview_readable(st, "vols") ? st->nvols : 0;
     nvol = rows_sync(&s_ui.vol_row, &s_ui.vol_made, nvol, s_ui.vol_pool, false, true);
     for (int i = 0; i < nvol; i++) {
-    uk_row_t *row = s_ui.vol_row[i];
-    if (!row) continue;
-    const fnos_vol_t *v = &st->vols[i];
-    /* 卷行副行带上文件系统（数据层一直有 vols[].fs，界面此前没用）：
-       "已用 2.0 TB / 总计 3.6 TB · ext4"。 */
-    snprintf(b, sizeof b, "剩余 %s / 总计 %s · %s",
-             fmt_cap(c1, sizeof c1, v->free_gb), fmt_cap(c2, sizeof c2, v->total_gb),
-             v->fs[0] ? v->fs : "-");
-    /* 每个卷的保留块 = 总量 - 已用 - 可用；>0.2 GB 才展示，避免 0.1 GB 舍入噪声。 */
-    const double reserved = (double)v->total_gb - v->used_gb - v->free_gb;
-    if (reserved > 0.2) {
-        size_t used_len = strlen(b);
-        if (used_len + 2 < sizeof b)
-            snprintf(b + used_len, sizeof b - used_len, " · 保留 %s",
-                     fmt_cap(c1, sizeof c1, reserved));
-    }
-    snprintf(c1, sizeof c1, "%.0f%%", v->pct);
-    /* 条色走配置后的 uk_pct_color，读数保持白色：
-       全项目只能有一套阈值，颜色限于局部仪表。
-       百分号写在数值里（val = "54%"）而不是拆到 unit：预览会断言
-       "54%" 这个**整串**在屏幕上，拆成两个 label 就找不到了。 */
-    /* 副行交给 uk_row_set（它会把 name2 也走数字过渡）；再 set_txt 覆盖一遍
-       会把这层动效按静态文本写掉。 */
-    uk_row_set(row, v->mnt, b, c1, NULL, gauge_value(v->pct), 0, vols_live);
-    if (!local_color_is(row->val, LV_STYLE_TEXT_COLOR, uk_c(vols_live ? UK_T1 : UK_T3)))
-        lv_obj_set_style_text_color(row->val, uk_c(vols_live ? UK_T1 : UK_T3), 0);
-    if (!local_color_is_part(row->bar, LV_STYLE_BG_COLOR,
-                             uk_c(vols_live ? uk_pct_color(v->pct) : UK_OFF), LV_PART_INDICATOR))
-        lv_obj_set_style_bg_color(row->bar, uk_c(vols_live ? uk_pct_color(v->pct) : UK_OFF), LV_PART_INDICATOR);
+        uk_row_t *row = s_ui.vol_row[i];
+        if (!row) continue;
+        const fnos_vol_t *v = &st->vols[i];
+        /* 卷行副行带上文件系统（数据层一直有 vols[].fs，界面此前没用）：
+           "已用 2.0 TB / 总计 3.6 TB · ext4"。 */
+        snprintf(b, sizeof b, "剩余 %s / 总计 %s · %s",
+                 fmt_cap(c1, sizeof c1, v->free_gb), fmt_cap(c2, sizeof c2, v->total_gb),
+                 v->fs[0] ? v->fs : "-");
+        /* 每个卷的保留块 = 总量 - 已用 - 可用；>0.2 GB 才展示，避免 0.1 GB 舍入噪声。 */
+        const double reserved = (double)v->total_gb - v->used_gb - v->free_gb;
+        if (reserved > 0.2) {
+            size_t used_len = strlen(b);
+            if (used_len + 2 < sizeof b)
+                snprintf(b + used_len, sizeof b - used_len, " · 保留 %s",
+                         fmt_cap(c1, sizeof c1, reserved));
+        }
+        snprintf(c1, sizeof c1, "%.0f%%", v->pct);
+        /* 条色走配置后的 uk_pct_color，读数保持白色：
+           全项目只能有一套阈值，颜色限于局部仪表。
+           百分号写在数值里（val = "54%"）而不是拆到 unit：预览会断言
+           "54%" 这个**整串**在屏幕上，拆成两个 label 就找不到了。 */
+        /* 副行交给 uk_row_set（它会把 name2 也走数字过渡）；再 set_txt 覆盖一遍
+           会把这层动效按静态文本写掉。 */
+        uk_row_set(row, v->mnt, b, c1, NULL, gauge_value(v->pct), 0, vols_live);
+        if (!local_color_is(row->val, LV_STYLE_TEXT_COLOR, uk_c(vols_live ? UK_T1 : UK_T3)))
+            lv_obj_set_style_text_color(row->val, uk_c(vols_live ? UK_T1 : UK_T3), 0);
+        if (!local_color_is_part(row->bar, LV_STYLE_BG_COLOR,
+                                 uk_c(vols_live ? uk_pct_color(v->pct) : UK_OFF), LV_PART_INDICATOR))
+            lv_obj_set_style_bg_color(row->bar, uk_c(vols_live ? uk_pct_color(v->pct) : UK_OFF), LV_PART_INDICATOR);
     }
     p1_vol = (uint32_t)esp_timer_get_time() - p1_t0; p1_t0 = (uint32_t)esp_timer_get_time();
 
@@ -6108,46 +6146,46 @@ static void refresh_p1(const fnos_status_t *st, const health_summary_t *health)
     int nraid = overview_readable(st, "raid") ? st->nraid : 0;
     nraid = rows_sync(&s_ui.raid_row, &s_ui.raid_made, nraid, s_ui.raid_pool, true, false);
     for (int i = 0; i < nraid; i++) {
-    uk_row_t *row = s_ui.raid_row[i];
-    if (!row) continue;
-    const fnos_raid_t *r = &st->raid[i];
-    /* 进度看 what（采集端把 resync/recovery/check 放在这里），不看 state：
-       state 只有首词（"active"/"inactive"），拿它 strstr 找 "recover" 永远找不到，
-       所以降级阵列的百分比从来没显示过（复核 §8.2）。 */
-    bool syncing = r->sync_pct >= 0 && r->sync_pct < 100;
-    const char *what = r->what[0] ? r->what : "resync";
-    snprintf(b, sizeof b, "%s · %d/%d · %s%s%s", r->lvl, r->have, r->want, r->state,
-             syncing ? " · " : "", syncing ? what : "");
-    /* 颜色/文案跟着 health 走：未知与外部容器不是"降级"，不该报红
-       （老采集端没有 health，只能按 ok 处理）。 */
-    const char *vtxt = "正常";
-    uint32_t col = UK_OK;
-    if (!r->ok) {
-        if      (!strcmp(r->health, "degraded"))  { vtxt = "降级";     col = UK_DANGER; }
-        else if (!strcmp(r->health, "inactive"))  { vtxt = "未启用";   col = UK_DANGER; }
-        else if (!strcmp(r->health, "readonly"))  { vtxt = "只读";     col = UK_WARN;   }
-        else if (!strcmp(r->health, "container")) { vtxt = "外部容器"; col = UK_T3;     }
-        else                                      { vtxt = "状态未知"; col = UK_T3;     }
-    }
-    if (syncing) {
-        snprintf(c1, sizeof c1, "%.0f%%", r->sync_pct);
-        vtxt = c1;
-        col = r->ok ? UK_WARN : UK_DANGER;
-    }
-    if (!raid_live) col = UK_T3;
-    uk_row_set(row,r->dev,b,vtxt,NULL,-1,col,raid_live);
-    /* 右侧那列默认是等宽数字字体；写中文（正常/降级）时必须换回 CJK，
-       否则预览直接报缺字（num 字体里没有汉字）。 */
-    /* All four status cells share one line height: a lone NUM_20 sync
-       percentage made that row 2px taller, which the list floor then
-       charged to every promised row (p1 audit 112 vs 116). */
-    if (lv_obj_get_style_text_font(row->val, 0) != UK_FONT_CJK_16)
-        lv_obj_set_style_text_font(row->val, UK_FONT_CJK_16, 0);
-    if (!local_color_is(row->val, LV_STYLE_TEXT_COLOR, uk_c(col)))
-        lv_obj_set_style_text_color(row->val, uk_c(col), 0);
-    /* RAID rows otherwise land on 51 or 52 depending on the status text
-       themselves; pin the item height so the list floor is deterministic. */
-    if (!local_i32_is(row->row, LV_STYLE_MIN_HEIGHT, 52)) lv_obj_set_style_min_height(row->row, 52, 0);
+        uk_row_t *row = s_ui.raid_row[i];
+        if (!row) continue;
+        const fnos_raid_t *r = &st->raid[i];
+        /* 进度看 what（采集端把 resync/recovery/check 放在这里），不看 state：
+           state 只有首词（"active"/"inactive"），拿它 strstr 找 "recover" 永远找不到，
+           所以降级阵列的百分比从来没显示过（复核 §8.2）。 */
+        bool syncing = r->sync_pct >= 0 && r->sync_pct < 100;
+        const char *what = r->what[0] ? r->what : "resync";
+        snprintf(b, sizeof b, "%s · %d/%d · %s%s%s", r->lvl, r->have, r->want, r->state,
+                 syncing ? " · " : "", syncing ? what : "");
+        /* 颜色/文案跟着 health 走：未知与外部容器不是"降级"，不该报红
+           （老采集端没有 health，只能按 ok 处理）。 */
+        const char *vtxt = "正常";
+        uint32_t col = UK_OK;
+        if (!r->ok) {
+            if      (!strcmp(r->health, "degraded"))  { vtxt = "降级";     col = UK_DANGER; }
+            else if (!strcmp(r->health, "inactive"))  { vtxt = "未启用";   col = UK_DANGER; }
+            else if (!strcmp(r->health, "readonly"))  { vtxt = "只读";     col = UK_WARN;   }
+            else if (!strcmp(r->health, "container")) { vtxt = "外部容器"; col = UK_T3;     }
+            else                                      { vtxt = "状态未知"; col = UK_T3;     }
+        }
+        if (syncing) {
+            snprintf(c1, sizeof c1, "%.0f%%", r->sync_pct);
+            vtxt = c1;
+            col = r->ok ? UK_WARN : UK_DANGER;
+        }
+        if (!raid_live) col = UK_T3;
+        uk_row_set(row,r->dev,b,vtxt,NULL,-1,col,raid_live);
+        /* 右侧那列默认是等宽数字字体；写中文（正常/降级）时必须换回 CJK，
+           否则预览直接报缺字（num 字体里没有汉字）。 */
+        /* All four status cells share one line height: a lone NUM_20 sync
+           percentage made that row 2px taller, which the list floor then
+           charged to every promised row (p1 audit 112 vs 116). */
+        if (lv_obj_get_style_text_font(row->val, 0) != UK_FONT_CJK_16)
+            lv_obj_set_style_text_font(row->val, UK_FONT_CJK_16, 0);
+        if (!local_color_is(row->val, LV_STYLE_TEXT_COLOR, uk_c(col)))
+            lv_obj_set_style_text_color(row->val, uk_c(col), 0);
+        /* RAID rows otherwise land on 51 or 52 depending on the status text
+           themselves; pin the item height so the list floor is deterministic. */
+        if (!local_i32_is(row->row, LV_STYLE_MIN_HEIGHT, 52)) lv_obj_set_style_min_height(row->row, 52, 0);
     }
     p1_raid = (uint32_t)esp_timer_get_time() - p1_t0; p1_t0 = (uint32_t)esp_timer_get_time();
 
@@ -6160,56 +6198,56 @@ static void refresh_p1(const fnos_status_t *st, const health_summary_t *health)
     const int64_t disk_ms = st->source_ts_ms > 0 ? st->source_ts_ms : st->recv_ms;
     const int64_t disk_seq = st->source_seq;
     for (int i = 0; i < ndisk; i++) {
-    uk_row_t *row = s_ui.disk_row[i];
-    if (!row) continue;
-    const fnos_disk_t *d = &st->disks[i];
-    /* 圆点只报三类结论：通过 / 异常 / 不知道（含采集过期与 smart 未采集），
-       别把 "standby"、"缺少工具"、"无权限" 都染成绿色。 */
-    const uint32_t smart_led = !disks_live ? UK_T3
-        : !strcmp(d->smart, "failed") ? UK_DANGER
-        : !strcmp(d->smart, "passed") ? UK_OK : UK_T3;
-    char read_ms[64], write_ms[64];
-    if (d->has_read_ms) snprintf(read_ms,sizeof read_ms,"%.2f ms",d->read_ms);
-    else snprintf(read_ms,sizeof read_ms,"--");
-    if (d->has_write_ms) snprintf(write_ms,sizeof write_ms,"%.2f ms",d->write_ms);
-    else snprintf(write_ms,sizeof write_ms,"--");
-    if (d->smart_ts>0 && st->source_ts>=d->smart_ts) {
-        set_txt(row->name2,"读 %s · 写 %s\n平均延迟 %s / %s\nSMART %s · %lld 秒前%s",
-            fmt_rate(c1,sizeof c1,d->rd_kbs),fmt_rate(c2,sizeof c2,d->wr_kbs),
-            read_ms,write_ms,smart_note(d->smart),(long long)(st->source_ts-d->smart_ts),
-            overview_live(st,"disks") ? "" : " · 旧值");
-    } else {
-        set_txt(row->name2,"读 %s · 写 %s\n平均延迟 %s / %s\nSMART %s%s",
-            fmt_rate(c1,sizeof c1,d->rd_kbs),fmt_rate(c2,sizeof c2,d->wr_kbs),
-            read_ms,write_ms,smart_note(d->smart),overview_live(st,"disks") ? "" : " · 旧值");
-    }
-    if (!local_color_is(row->name2, LV_STYLE_TEXT_COLOR,
-                        uk_c(!strcmp(d->smart,"failed") && overview_live(st,"disks") ? UK_DANGER : UK_T3)))
-        lv_obj_set_style_text_color(row->name2,uk_c(!strcmp(d->smart,"failed") && overview_live(st,"disks") ? UK_DANGER : UK_T3),0);
-    if (lv_obj_get_style_text_font(row->val, 0) != UK_FONT_CJK_16)
-        lv_obj_set_style_text_font(row->val, UK_FONT_CJK_16, 0);
-    /* 行里只放速率：卡头的 "· 旧值" 与圆点已经说明新鲜度，再带 5 个字前缀会把
-       设备名挤出第一行（nvme0n1 只剩 "nv"）。 */
-    const bool failed = !strcmp(d->smart, "failed");
-    float rd = d->rd_kbs, wr = d->wr_kbs;
-    if (i < s_disk_motion_count) {
-        disk_rate_pair_t *m = &s_disk_motion[i];
-        if (!d->dev || !d->dev[0] || strcmp(lv_label_get_text(row->name1), d->dev))
-            m->read.last_ms = m->write.last_ms = 0;
-        readout_sample(&m->read, rd, rd, disks_live && !failed && rd >= 0, disk_cadence, disk_now, disk_ms, disk_seq);
-        readout_sample(&m->write, wr, wr, disks_live && !failed && wr >= 0, disk_cadence, disk_now, disk_ms, disk_seq);
-        rd = m->read.value; wr = m->write.value;
-    }
-    char value[80];
-    disk_rates_text(value, sizeof value, rd, wr);
-    uk_row_set(row, d->dev, lv_label_get_text(row->name2), failed ? "SMART 异常" : value,
-               NULL, -1, smart_led, false);
-    if (!local_color_is(row->val, LV_STYLE_TEXT_COLOR,
-                        uk_c(!overview_live(st,"disks") ? UK_T3 :
-                             !strcmp(d->smart,"failed") ? UK_DANGER : UK_T1)))
-        lv_obj_set_style_text_color(row->val, uk_c(!overview_live(st,"disks") ? UK_T3 :
-                !strcmp(d->smart,"failed") ? UK_DANGER : UK_T1), 0);
-    show(row->name2, false); /* Full diagnostics remain available to details. */
+        uk_row_t *row = s_ui.disk_row[i];
+        if (!row) continue;
+        const fnos_disk_t *d = &st->disks[i];
+        /* 圆点只报三类结论：通过 / 异常 / 不知道（含采集过期与 smart 未采集），
+           别把 "standby"、"缺少工具"、"无权限" 都染成绿色。 */
+        const uint32_t smart_led = !disks_live ? UK_T3
+            : !strcmp(d->smart, "failed") ? UK_DANGER
+            : !strcmp(d->smart, "passed") ? UK_OK : UK_T3;
+        char read_ms[64], write_ms[64];
+        if (d->has_read_ms) snprintf(read_ms,sizeof read_ms,"%.2f ms",d->read_ms);
+        else snprintf(read_ms,sizeof read_ms,"--");
+        if (d->has_write_ms) snprintf(write_ms,sizeof write_ms,"%.2f ms",d->write_ms);
+        else snprintf(write_ms,sizeof write_ms,"--");
+        if (d->smart_ts>0 && st->source_ts>=d->smart_ts) {
+            set_txt(row->name2,"读 %s · 写 %s\n平均延迟 %s / %s\nSMART %s · %lld 秒前%s",
+                fmt_rate(c1,sizeof c1,d->rd_kbs),fmt_rate(c2,sizeof c2,d->wr_kbs),
+                read_ms,write_ms,smart_note(d->smart),(long long)(st->source_ts-d->smart_ts),
+                overview_live(st,"disks") ? "" : " · 旧值");
+        } else {
+            set_txt(row->name2,"读 %s · 写 %s\n平均延迟 %s / %s\nSMART %s%s",
+                fmt_rate(c1,sizeof c1,d->rd_kbs),fmt_rate(c2,sizeof c2,d->wr_kbs),
+                read_ms,write_ms,smart_note(d->smart),overview_live(st,"disks") ? "" : " · 旧值");
+        }
+        if (!local_color_is(row->name2, LV_STYLE_TEXT_COLOR,
+                            uk_c(!strcmp(d->smart,"failed") && overview_live(st,"disks") ? UK_DANGER : UK_T3)))
+            lv_obj_set_style_text_color(row->name2,uk_c(!strcmp(d->smart,"failed") && overview_live(st,"disks") ? UK_DANGER : UK_T3),0);
+        if (lv_obj_get_style_text_font(row->val, 0) != UK_FONT_CJK_16)
+            lv_obj_set_style_text_font(row->val, UK_FONT_CJK_16, 0);
+        /* 行里只放速率：卡头的 "· 旧值" 与圆点已经说明新鲜度，再带 5 个字前缀会把
+           设备名挤出第一行（nvme0n1 只剩 "nv"）。 */
+        const bool failed = !strcmp(d->smart, "failed");
+        float rd = d->rd_kbs, wr = d->wr_kbs;
+        if (i < s_disk_motion_count) {
+            disk_rate_pair_t *m = &s_disk_motion[i];
+            if (!d->dev || !d->dev[0] || strcmp(lv_label_get_text(row->name1), d->dev))
+                m->read.last_ms = m->write.last_ms = 0;
+            readout_sample(&m->read, rd, rd, disks_live && !failed && rd >= 0, disk_cadence, disk_now, disk_ms, disk_seq);
+            readout_sample(&m->write, wr, wr, disks_live && !failed && wr >= 0, disk_cadence, disk_now, disk_ms, disk_seq);
+            rd = m->read.value; wr = m->write.value;
+        }
+        char value[80];
+        disk_rates_text(value, sizeof value, rd, wr);
+        uk_row_set(row, d->dev, lv_label_get_text(row->name2), failed ? "SMART 异常" : value,
+                   NULL, -1, smart_led, false);
+        if (!local_color_is(row->val, LV_STYLE_TEXT_COLOR,
+                            uk_c(!overview_live(st,"disks") ? UK_T3 :
+                                 !strcmp(d->smart,"failed") ? UK_DANGER : UK_T1)))
+            lv_obj_set_style_text_color(row->val, uk_c(!overview_live(st,"disks") ? UK_T3 :
+                    !strcmp(d->smart,"failed") ? UK_DANGER : UK_T1), 0);
+        show(row->name2, false); /* Full diagnostics remain available to details. */
     }
     p1_disk = (uint32_t)esp_timer_get_time() - p1_t0;
     bool vols = overview_readable(st, "vols") && st->nvols > 0;
@@ -6236,39 +6274,39 @@ static void refresh_p2(const fnos_status_t *st, const health_summary_t *health)
     const bool net_readable = overview_readable(st, "net");
     const bool net_live = net_readable && overview_live(st, "net");
     {
-    char nb[32], sb[64];
-    const char *v, *u;
-    for (int i = 0; i < 3; i++) {
-        uk_kpi_t *k = s_ui.kpi2[i];
-        if (!k) continue;
-        if (i == 2) set_txt(k->sub, "%s", st->net.ifname[0] ? st->net.ifname : "—");
-        else (net_live ? set_num : set_txt)(k->sub, "累计 %s",
-                fmt_cap(c1, sizeof c1, i == 0 ? st->net.tx_total_gb : st->net.rx_total_gb));
-        show(k->bar, false);
-        lv_obj_set_style_text_color(k->val, uk_c(net_live ? UK_T1 : UK_T3), 0);
-    }
+        char nb[32], sb[64];
+        const char *v, *u;
+        for (int i = 0; i < 3; i++) {
+            uk_kpi_t *k = s_ui.kpi2[i];
+            if (!k) continue;
+            if (i == 2) set_txt(k->sub, "%s", st->net.ifname[0] ? st->net.ifname : "—");
+            else (net_live ? set_num : set_txt)(k->sub, "累计 %s",
+                    fmt_cap(c1, sizeof c1, i == 0 ? st->net.tx_total_gb : st->net.rx_total_gb));
+            show(k->bar, false);
+            lv_obj_set_style_text_color(k->val, uk_c(net_live ? UK_T1 : UK_T3), 0);
+        }
 
-    snprintf(nb, sizeof nb, "%d ms", st->http_ms);
-    rate_split(nb, &v, &u);
-    fnos_data_diag_t diag={0};
-    fnos_data_diag(&diag);
-    if (diag.ok_count || diag.fail_count) snprintf(sb,sizeof sb,"P95 %d ms · 最近至多 64 次",diag.p95_ms);
-    else snprintf(sb,sizeof sb,"P95 等待采样");
-    uk_kpi_set(s_ui.kpi2[3], v, u, sb, -1, true);
+        snprintf(nb, sizeof nb, "%d ms", st->http_ms);
+        rate_split(nb, &v, &u);
+        fnos_data_diag_t diag={0};
+        fnos_data_diag(&diag);
+        if (diag.ok_count || diag.fail_count) snprintf(sb,sizeof sb,"P95 %d ms · 最近至多 64 次",diag.p95_ms);
+        else snprintf(sb,sizeof sb,"P95 等待采样");
+        uk_kpi_set(s_ui.kpi2[3], v, u, sb, -1, true);
     }
 
     /* Both lines share a scale. Peaks use the original window, independently
        of the displayed mean; a short spike must remain visible in its reading. */
     {
-    int32_t peak_tx = chart_peak(s_ui.tr_net, 0);
-    int32_t peak_rx = chart_peak(s_ui.tr_net, 1);
-    int32_t ymax = network_chart_max(peak_tx, peak_rx,
-                                     st->net.rx_kbs, st->net.tx_kbs, 20);
-    uk_trend_set_range(s_ui.tr_net, 0, ymax);
-    chart_range_note(s_ui.tr_net);
-    s_net_peak[0] = peak_tx;
-    s_net_peak[1] = peak_rx;
-    present_rates(2, net_readable);
+        int32_t peak_tx = chart_peak(s_ui.tr_net, 0);
+        int32_t peak_rx = chart_peak(s_ui.tr_net, 1);
+        int32_t ymax = network_chart_max(peak_tx, peak_rx,
+                                         st->net.rx_kbs, st->net.tx_kbs, 20);
+        uk_trend_set_range(s_ui.tr_net, 0, ymax);
+        chart_range_note(s_ui.tr_net);
+        s_net_peak[0] = peak_tx;
+        s_net_peak[1] = peak_rx;
+        present_rates(2, net_readable);
     }
 
     /* Older collectors supply one selected interface. New frames supply all
@@ -6283,12 +6321,12 @@ static void refresh_p2(const fnos_status_t *st, const health_summary_t *health)
     show(s_ui.net_card, nnets>0 || !net_readable);
     network_pool_layout();
     if (!st->ever_ok) {
-for (int i = 0; i < 4; i++) uk_kpi_set(s_ui.kpi2[i], "-", "", "等待数据", -1, true);
-set_num(s_ui.tr_tx_lbl, "等待数据");
-set_num(s_ui.tr_rx_lbl, "等待数据");
-set_txt(s_ui.net_axis, "无数据");
-/* 从没采到过数据：把图清空，不留上一轮的残影 */
-uk_trend_clear(s_ui.tr_net);
+        for (int i = 0; i < 4; i++) uk_kpi_set(s_ui.kpi2[i], "-", "", "等待数据", -1, true);
+        set_num(s_ui.tr_tx_lbl, "等待数据");
+        set_num(s_ui.tr_rx_lbl, "等待数据");
+        set_txt(s_ui.net_axis, "无数据");
+        /* 从没采到过数据：把图清空，不留上一轮的残影 */
+        uk_trend_clear(s_ui.tr_net);
     }
     network_layout();
     history_live(s_ui.tr_net, st, "net");
@@ -6338,62 +6376,62 @@ static void refresh_p3(const fnos_status_t *st, const health_summary_t *health)
     show(s_ui.dock_empty, ndock == 0); show(s_ui.dock_pool, ndock > 0);
     show(s_ui.temp_empty, st->ntemps == 0); show(s_ui.p3_temp_pool, st->ntemps > 0);
     if (!st->ever_ok) {
-set_txt(s_ui.system_note, "等待采集，尚无有效快照");
-set_num(s_ui.system_note2, "%s", "");
+        set_txt(s_ui.system_note, "等待采集，尚无有效快照");
+        set_num(s_ui.system_note2, "%s", "");
     }
     module_note(s_ui.dock_card,st,"docker");
     module_note(s_ui.p3_temp_card,st,"temps");
     ndock = rows_sync(&s_ui.dock_row, &s_ui.dock_made, ndock, s_ui.dock_pool, true, false);
     for (int i = 0; i < ndock; i++) {
-    const fnos_docker_t *d = &st->docker[i];
-    uk_row_t *r = s_ui.dock_row[i];
-    const char *prefix = dock_live ? "" : (dock_partial ? "部分可读 · " : "上次");
-    char cpu[64], mem[64], restarts[32];
-    if (d->has_cpu && d->up) snprintf(cpu,sizeof cpu,"%.1f%%",d->cpu_pct); else snprintf(cpu,sizeof cpu,"--");
-    if (d->has_mem && d->up) snprintf(mem,sizeof mem,"%.0f MB",d->mem_mb); else snprintf(mem,sizeof mem,"--");
-    if (d->has_restarts) snprintf(restarts,sizeof restarts,"%u",(unsigned)d->restarts); else snprintf(restarts,sizeof restarts,"--");
-    if (d->metrics_ts>0 && st->source_ts>=d->metrics_ts)
-        set_txt(r->name2,"%s%s\nCPU %s · 内存 %s\n重启 %s · %lld 秒前",prefix,d->up ? "运行中" : d->s,
-            cpu,mem,restarts,(long long)(st->source_ts-d->metrics_ts));
-    else set_txt(r->name2,"%s%s\nCPU %s · 内存 %s\n重启 %s · %s",prefix,d->up ? "运行中" : d->s,
-            cpu,mem,restarts,d->metrics_ts>0 ? "资源已采集" : "资源未采集");
-    if (!local_color_is(r->name2, LV_STYLE_TEXT_COLOR, uk_c(dock_live ? UK_T2 : UK_T3)))
-        lv_obj_set_style_text_color(r->name2, uk_c(dock_live ? UK_T2 : UK_T3), 0);
-    if (lv_obj_get_style_text_font(r->val, 0) != UK_FONT_CJK_16)
-        lv_obj_set_style_text_font(r->val, UK_FONT_CJK_16, 0);
-    set_txt(r->val, "%s%s", prefix, d->up ? "运行中" : "已停止");
-    if (!local_color_is(r->val, LV_STYLE_TEXT_COLOR, uk_c(dock_live ? UK_T2 : UK_T3)))
-        lv_obj_set_style_text_color(r->val, uk_c(dock_live ? UK_T2 : UK_T3), 0);
-    uk_row_set(r, d->n, lv_label_get_text(r->name2), lv_label_get_text(r->val),
-               NULL, -1, !dock_live ? UK_OFF : d->up ? UK_OK : UK_WARN, true);
-    show(r->name2, false);
+        const fnos_docker_t *d = &st->docker[i];
+        uk_row_t *r = s_ui.dock_row[i];
+        const char *prefix = dock_live ? "" : (dock_partial ? "部分可读 · " : "上次");
+        char cpu[64], mem[64], restarts[32];
+        if (d->has_cpu && d->up) snprintf(cpu,sizeof cpu,"%.1f%%",d->cpu_pct); else snprintf(cpu,sizeof cpu,"--");
+        if (d->has_mem && d->up) snprintf(mem,sizeof mem,"%.0f MB",d->mem_mb); else snprintf(mem,sizeof mem,"--");
+        if (d->has_restarts) snprintf(restarts,sizeof restarts,"%u",(unsigned)d->restarts); else snprintf(restarts,sizeof restarts,"--");
+        if (d->metrics_ts>0 && st->source_ts>=d->metrics_ts)
+            set_txt(r->name2,"%s%s\nCPU %s · 内存 %s\n重启 %s · %lld 秒前",prefix,d->up ? "运行中" : d->s,
+                cpu,mem,restarts,(long long)(st->source_ts-d->metrics_ts));
+        else set_txt(r->name2,"%s%s\nCPU %s · 内存 %s\n重启 %s · %s",prefix,d->up ? "运行中" : d->s,
+                cpu,mem,restarts,d->metrics_ts>0 ? "资源已采集" : "资源未采集");
+        if (!local_color_is(r->name2, LV_STYLE_TEXT_COLOR, uk_c(dock_live ? UK_T2 : UK_T3)))
+            lv_obj_set_style_text_color(r->name2, uk_c(dock_live ? UK_T2 : UK_T3), 0);
+        if (lv_obj_get_style_text_font(r->val, 0) != UK_FONT_CJK_16)
+            lv_obj_set_style_text_font(r->val, UK_FONT_CJK_16, 0);
+        set_txt(r->val, "%s%s", prefix, d->up ? "运行中" : "已停止");
+        if (!local_color_is(r->val, LV_STYLE_TEXT_COLOR, uk_c(dock_live ? UK_T2 : UK_T3)))
+            lv_obj_set_style_text_color(r->val, uk_c(dock_live ? UK_T2 : UK_T3), 0);
+        uk_row_set(r, d->n, lv_label_get_text(r->name2), lv_label_get_text(r->val),
+                   NULL, -1, !dock_live ? UK_OFF : d->up ? UK_OK : UK_WARN, true);
+        show(r->name2, false);
     }
     const bool temps_readable = overview_readable(st, "temps");
     const bool temps_live = temps_readable && overview_live(st, "temps");
     bool tgrp_ok = temp_groups();
     if (tgrp_ok) {
-int ndev = temps_readable ? s_tgrp_n : 0;
-ndev = rows_sync(&s_ui.p3_temp_row, &s_ui.p3_temp_made, ndev, s_ui.p3_temp_pool, true, true);
-for (int i = 0; i < ndev; i++) {
-    const temp_grp_t *g = &s_tgrp[i];
-    uk_row_t *r = s_ui.p3_temp_row[i];
-    if (!r) continue;
-    const fnos_temp_t *ht = &st->temps[g->hot];
-    const fnos_temp_t *g0 = &st->temps[g->first];
-    char sub[80], vb[16];
-    /* Stable device ID comes before incidental channel text, so clipping keeps identity. */
-    if (g->dup) snprintf(sub, sizeof sub, "%s · %d 路 · %s", g->dev, g->count, ht->ch);
-    else if (ht->ch[0]) snprintf(sub, sizeof sub, "最热 %s · %d 路", ht->ch, g->count);
-    else snprintf(sub, sizeof sub, "%d 路", g->count);
-    const char *nm = g0->dn[0] ? g0->dn : g0->dev;
-    snprintf(vb, sizeof vb, "%.1f", g->max_c);
-    uint32_t tc = temps_live ? uk_temp_color(g->max_c) : UK_T3;
-    uk_row_set(r, nm, sub, vb, "°C", gauge_value(g->max_c), tc, temps_live);
-    /* 原来这里再 set_txt(name2, 与 sub 同文) 覆盖一遍：文本一样，却把
-       uk_row_set 里刚起的数字过渡清掉，副行永远是静态的。删掉即可。 */
-    lv_obj_set_style_text_color(r->val, uk_c(tc), 0);
-    if (r->bar) lv_obj_set_style_bg_color(r->bar, uk_c(tc), LV_PART_INDICATOR);
-}
+        int ndev = temps_readable ? s_tgrp_n : 0;
+        ndev = rows_sync(&s_ui.p3_temp_row, &s_ui.p3_temp_made, ndev, s_ui.p3_temp_pool, true, true);
+        for (int i = 0; i < ndev; i++) {
+            const temp_grp_t *g = &s_tgrp[i];
+            uk_row_t *r = s_ui.p3_temp_row[i];
+            if (!r) continue;
+            const fnos_temp_t *ht = &st->temps[g->hot];
+            const fnos_temp_t *g0 = &st->temps[g->first];
+            char sub[80], vb[16];
+            /* Stable device ID comes before incidental channel text, so clipping keeps identity. */
+            if (g->dup) snprintf(sub, sizeof sub, "%s · %d 路 · %s", g->dev, g->count, ht->ch);
+            else if (ht->ch[0]) snprintf(sub, sizeof sub, "最热 %s · %d 路", ht->ch, g->count);
+            else snprintf(sub, sizeof sub, "%d 路", g->count);
+            const char *nm = g0->dn[0] ? g0->dn : g0->dev;
+            snprintf(vb, sizeof vb, "%.1f", g->max_c);
+            uint32_t tc = temps_live ? uk_temp_color(g->max_c) : UK_T3;
+            uk_row_set(r, nm, sub, vb, "°C", gauge_value(g->max_c), tc, temps_live);
+            /* 原来这里再 set_txt(name2, 与 sub 同文) 覆盖一遍：文本一样，却把
+               uk_row_set 里刚起的数字过渡清掉，副行永远是静态的。删掉即可。 */
+            lv_obj_set_style_text_color(r->val, uk_c(tc), 0);
+            if (r->bar) lv_obj_set_style_bg_color(r->bar, uk_c(tc), LV_PART_INDICATOR);
+        }
     }
     set_txt(s_ui.agent_detail[0], "%s", st->host[0] ? st->host : "-");
     /* 端点显示板子实际在用的地址：配对保存后用快照里的 host/port，编译期默认值只兜底。
@@ -6414,26 +6452,26 @@ for (int i = 0; i < ndev; i++) {
     /* 协议：只在真比本机新时说清楚"哪些东西看不到"，不然用户会以为界面漏了数据。 */
     if (st->proto <= 0)        set_txt(s_ui.agent_detail[8], "未上报（旧版应用，按 v1 读）");
     else if (st->proto > FNOS_PROTO_KNOWN)
-    set_txt(s_ui.agent_detail[8], "v%d（本机只认到 v%d，新字段会忽略）", st->proto, FNOS_PROTO_KNOWN);
+        set_txt(s_ui.agent_detail[8], "v%d（本机只认到 v%d，新字段会忽略）", st->proto, FNOS_PROTO_KNOWN);
     else                       set_txt(s_ui.agent_detail[8], "v%d", st->proto);
 
     /* Diagnostics retain every module name and status, including future keys. */
     if (!st->nmods) set_txt(s_ui.agent_detail[9],"未上报（旧版应用）");
     else {
-    size_t cap=1;
-    for (int i=0;i<st->nmods;i++)
-        cap+=strlen(st->mods[i].name)+strlen(mod_status_cn(st->mods[i].status))+sizeof " · ";
-    char *segments=uk_alloc(cap);
-    if (segments) {
-        size_t at=0;
+        size_t cap=1;
         for (int i=0;i<st->nmods;i++)
-            at+=(size_t)snprintf(segments+at,cap-at,"%s%s %s",i ? " · " : "",
-                st->mods[i].name,mod_status_cn(st->mods[i].status));
-        set_txt(s_ui.agent_detail[9],"%s",segments);
-        lv_label_set_long_mode(s_ui.agent_detail[9],LV_LABEL_LONG_MODE_WRAP);
-        lv_obj_set_height(s_ui.agent_detail[9],LV_SIZE_CONTENT);
-        lv_free(segments);
-    }
+            cap+=strlen(st->mods[i].name)+strlen(mod_status_cn(st->mods[i].status))+sizeof " · ";
+        char *segments=uk_alloc(cap);
+        if (segments) {
+            size_t at=0;
+            for (int i=0;i<st->nmods;i++)
+                at+=(size_t)snprintf(segments+at,cap-at,"%s%s %s",i ? " · " : "",
+                    st->mods[i].name,mod_status_cn(st->mods[i].status));
+            set_txt(s_ui.agent_detail[9],"%s",segments);
+            lv_label_set_long_mode(s_ui.agent_detail[9],LV_LABEL_LONG_MODE_WRAP);
+            lv_obj_set_height(s_ui.agent_detail[9],LV_SIZE_CONTENT);
+            lv_free(segments);
+        }
     }
     set_txt(s_ui.agent_detail[UI_AGENT_ROWS - 1], "%s", motion_reduced() ? "精简" : "完整");
     set_txt(s_ui.scope_note[3], "%d 容器 · %d 路温度 · 点按详情", st->ndocker, st->ntemps);
@@ -6447,95 +6485,142 @@ static void refresh_p4(const fnos_status_t *st, const health_summary_t *health)
     const bool temps_live = temps_readable && overview_live(st, "temps");
     bool tgrp_ok = temp_groups();
     if (tgrp_ok) {
-/* P4: topology and user choice drive layout; ordinary samples update values. */
-int nblk = temps_readable ? s_tgrp_n : 0;
-for (int i = 0; i < nblk; i++) {
-    s_tgrp[i].collapsed = true;
-    for (int old = 0; old < s_ui.temp_blk_made; old++) {
-        if (s_ui.temp_blk[old].dev && !strcmp(s_ui.temp_blk[old].dev, s_tgrp[i].dev)) {
-            s_tgrp[i].collapsed = s_ui.temp_blk[old].collapsed;
-            break;
+        /* P4: topology and user choice drive layout; ordinary samples update values. */
+        int nblk = temps_readable ? s_tgrp_n : 0;
+        for (int i = 0; i < nblk; i++) {
+            s_tgrp[i].collapsed = true;
+            for (int old = 0; old < s_ui.temp_blk_made; old++) {
+                if (s_ui.temp_blk[old].dev && !strcmp(s_ui.temp_blk[old].dev, s_tgrp[i].dev)) {
+                    s_tgrp[i].collapsed = s_ui.temp_blk[old].collapsed;
+                    break;
+                }
+            }
         }
-    }
-}
-if (nblk > s_ui.temp_blk_capacity) {
-    temp_blk_t *grown = uk_realloc(s_ui.temp_blk, (size_t)nblk * sizeof *grown);
-    if (grown) {
-        memset(grown + s_ui.temp_blk_capacity, 0, (nblk - s_ui.temp_blk_capacity) * sizeof *grown);
-        s_ui.temp_blk = grown;
-        s_ui.temp_blk_capacity = nblk;
-    } else {
-        s_temp_hidden += nblk - LV_MIN(nblk, s_ui.temp_blk_made);   /* 审计 B23 */
-        nblk = LV_MIN(nblk, s_ui.temp_blk_made);
-    }
-}
-for (int i = s_ui.temp_blk_made; i < nblk; i++) temp_blk_build(i);
-/* 设备数变少时**销毁**多余的块（不是隐藏）：池重排会把池里的条目重新显示出来，
-   留着"隐藏的块"下一拍就会带着上一帧的旧温度回到屏幕上。 */
-if (nblk < s_ui.temp_blk_made) {
-    for (int i = nblk; i < s_ui.temp_blk_made; i++) {
-        if (s_ui.temp_blk[i].box) lv_obj_delete(s_ui.temp_blk[i].box);
-        lv_free(s_ui.temp_blk[i].channels);
-        lv_free(s_ui.temp_blk[i].dev);
-        memset(&s_ui.temp_blk[i], 0, sizeof s_ui.temp_blk[i]);
-    }
-}
-s_ui.temp_blk_made = nblk;
+        if (nblk > s_ui.temp_blk_capacity) {
+            temp_blk_t *grown = uk_realloc(s_ui.temp_blk, (size_t)nblk * sizeof *grown);
+            if (grown) {
+                memset(grown + s_ui.temp_blk_capacity, 0, (nblk - s_ui.temp_blk_capacity) * sizeof *grown);
+                s_ui.temp_blk = grown;
+                s_ui.temp_blk_capacity = nblk;
+            } else {
+                s_temp_hidden += nblk - LV_MIN(nblk, s_ui.temp_blk_made);   /* 审计 B23 */
+                nblk = LV_MIN(nblk, s_ui.temp_blk_made);
+            }
+        }
+        for (int i = s_ui.temp_blk_made; i < nblk; i++) temp_blk_build(i);
+        /* 设备数变少时**销毁**多余的块（不是隐藏）：池重排会把池里的条目重新显示出来，
+           留着"隐藏的块"下一拍就会带着上一帧的旧温度回到屏幕上。 */
+        if (nblk < s_ui.temp_blk_made) {
+            for (int i = nblk; i < s_ui.temp_blk_made; i++) {
+                if (s_ui.temp_blk[i].box) lv_obj_delete(s_ui.temp_blk[i].box);
+                lv_free(s_ui.temp_blk[i].channels);
+                lv_free(s_ui.temp_blk[i].dev);
+                memset(&s_ui.temp_blk[i], 0, sizeof s_ui.temp_blk[i]);
+            }
+        }
+        s_ui.temp_blk_made = nblk;
 
-for (int i = 0; i < nblk; i++) { s_ui.temp_blk[i].collapsed = s_tgrp[i].collapsed; temp_blk_fill(i); }
-/* 设备块文案/通道行变化会改内容高；n/w/h 缓存不变也必须重排，否则块按旧高
-   101px 摆位，最后一行"展开 N 路"会掉出块外 17px。 */
-s_p4_n = -1;
-pool_layout(&s_p4_n, &s_p4_w, &s_p4_h, nblk,
-            s_ui.temp_pool, UK_ENTITY_MIN_WIDTH, false, NULL);
-if (s_ui.temp_empty_all) {
-    bool none = st->ever_ok && (!temps_readable || st->ntemps == 0);
-    if (none) lv_obj_remove_flag(s_ui.temp_empty_all, LV_OBJ_FLAG_HIDDEN);
-    else      lv_obj_add_flag(s_ui.temp_empty_all, LV_OBJ_FLAG_HIDDEN);
-}
+        for (int i = 0; i < nblk; i++) { s_ui.temp_blk[i].collapsed = s_tgrp[i].collapsed; temp_blk_fill(i); }
+        /* 文案/通道行变化已在 temp_blk_fill 里把 s_p4_n 置 -1；没有几何变化时
+           pool_layout 只解一次布局就返回，不必每拍全量重排。 */
+        pool_layout(&s_p4_n, &s_p4_w, &s_p4_h, nblk,
+                    s_ui.temp_pool, UK_ENTITY_MIN_WIDTH, false, NULL);
+        if (s_ui.temp_empty_all) {
+            bool none = st->ever_ok && (!temps_readable || st->ntemps == 0);
+            if (none) lv_obj_remove_flag(s_ui.temp_empty_all, LV_OBJ_FLAG_HIDDEN);
+            else      lv_obj_add_flag(s_ui.temp_empty_all, LV_OBJ_FLAG_HIDDEN);
+        }
     }
     module_note(s_ui.temp_card,st,"temps");
     lv_obj_set_style_text_color(s_ui.temp_hero, uk_c(temps_live ? UK_T1 : UK_T3), 0);
     if (!temps_readable) {
-    set_txt(s_ui.temp_hero, "--");
-    set_txt(s_ui.temp_hero_unit, "%s", "");
-    const char *state = overview_module_state(st, "temps");
-    set_txt(s_ui.temp_note, "%s", st->ever_ok && state ? mod_status_cn(state) : "等待数据");
-    set_txt(s_ui.temp_note2, "%s", "");
-    lv_obj_set_style_bg_color(s_ui.temp_hero_dot, uk_c(UK_T3), 0);
-    dot_glow(s_ui.temp_hero_dot, UK_T3, 0);
+        set_txt(s_ui.temp_hero, "--");
+        set_txt(s_ui.temp_hero_unit, "%s", "");
+        const char *state = overview_module_state(st, "temps");
+        set_txt(s_ui.temp_note, "%s", st->ever_ok && state ? mod_status_cn(state) : "等待数据");
+        set_txt(s_ui.temp_note2, "%s", "");
+        lv_obj_set_style_bg_color(s_ui.temp_hero_dot, uk_c(UK_T3), 0);
+        dot_glow(s_ui.temp_hero_dot, UK_T3, 0);
     } else if (st->ntemps == 0) {
-    set_num(s_ui.temp_hero, "--");
-    set_txt(s_ui.temp_hero_unit, "°C");
-    set_txt(s_ui.temp_note, "采集端没有上报温度通道");
-    set_txt(s_ui.temp_note2, "看「设置」页的采集段一行：temps 可能是 denied / missing");
-    lv_obj_set_style_bg_color(s_ui.temp_hero_dot, uk_c(UK_T3), 0);
-    dot_glow(s_ui.temp_hero_dot, UK_T3, 0);
+        set_num(s_ui.temp_hero, "--");
+        set_txt(s_ui.temp_hero_unit, "°C");
+        set_txt(s_ui.temp_note, "采集端没有上报温度通道");
+        set_txt(s_ui.temp_note2, "看「设置」页的采集段一行：temps 可能是 denied / missing");
+        lv_obj_set_style_bg_color(s_ui.temp_hero_dot, uk_c(UK_T3), 0);
+        dot_glow(s_ui.temp_hero_dot, UK_T3, 0);
     } else {
-    int danger = 0, warn = 0;
-    const fnos_temp_t *h = &st->temps[0];
-    for (int i = 0; i < st->ntemps; i++) {
-        if (st->temps[i].c >= UK_TEMP_DANGER) danger++;
-        if (st->temps[i].c >= UK_TEMP_WARM) warn++;
-        /* 列表按"设备名+通道名"固定排序（见 fnos_data.c），所以最热的那一路
-           不再固定在第 0 行 —— 这里自己扫一遍 max，别假设 temps[0] 是最热的。 */
-        if (st->temps[i].c > h->c) h = &st->temps[i];
+        int danger = 0, warn = 0;
+        const fnos_temp_t *h = &st->temps[0];
+        for (int i = 0; i < st->ntemps; i++) {
+            if (st->temps[i].c >= UK_TEMP_DANGER) danger++;
+            if (st->temps[i].c >= UK_TEMP_WARM) warn++;
+            /* 列表按"设备名+通道名"固定排序（见 fnos_data.c），所以最热的那一路
+               不再固定在第 0 行 —— 这里自己扫一遍 max，别假设 temps[0] 是最热的。 */
+            if (st->temps[i].c > h->c) h = &st->temps[i];
+        }
+        /* 摘要是全宽 900px，放得下完整设备名 —— 这里优先 dn（"Marvell AQC113 10GbE"），
+           没有才退回 dev（enp1s0）。 */
+        const char *hn = h->dn[0] ? h->dn : h->dev;
+        /* The current hottest reading shares severity with its dot and device bar. */
+        const uint32_t hc = temps_live ? uk_temp_color(h->c) : UK_T3;
+        lv_obj_set_style_text_color(s_ui.temp_hero, uk_c(hc), 0);
+        (temps_live ? set_num : set_txt)(s_ui.temp_hero, "%.1f", h->c);
+        set_txt(s_ui.temp_hero_unit, "°C");
+        lv_obj_set_style_bg_color(s_ui.temp_hero_dot, uk_c(hc), 0);
+        dot_glow(s_ui.temp_hero_dot, hc, temps_live ? UK_GLOW_OPA : 0);
+        if (h->ch[0]) set_txt(s_ui.temp_note, "%s最热 %s · %s", temps_live ? "" : "旧值 · ", hn, h->ch);
+        else          set_txt(s_ui.temp_note, "%s最热 %s", temps_live ? "" : "旧值 · ", hn);
+        set_txt(s_ui.temp_note2, "%d 路 · ≥%.0f°C 关注 %d · ≥%.0f°C 高温 %d",
+                st->ntemps, (double)UK_TEMP_WARM, warn, (double)UK_TEMP_DANGER, danger);
     }
-    /* 摘要是全宽 900px，放得下完整设备名 —— 这里优先 dn（"Marvell AQC113 10GbE"），
-       没有才退回 dev（enp1s0）。 */
-    const char *hn = h->dn[0] ? h->dn : h->dev;
-    /* The current hottest reading shares severity with its dot and device bar. */
-    const uint32_t hc = temps_live ? uk_temp_color(h->c) : UK_T3;
-    lv_obj_set_style_text_color(s_ui.temp_hero, uk_c(hc), 0);
-    (temps_live ? set_num : set_txt)(s_ui.temp_hero, "%.1f", h->c);
-    set_txt(s_ui.temp_hero_unit, "°C");
-    lv_obj_set_style_bg_color(s_ui.temp_hero_dot, uk_c(hc), 0);
-    dot_glow(s_ui.temp_hero_dot, hc, temps_live ? UK_GLOW_OPA : 0);
-    if (h->ch[0]) set_txt(s_ui.temp_note, "%s最热 %s · %s", temps_live ? "" : "旧值 · ", hn, h->ch);
-    else          set_txt(s_ui.temp_note, "%s最热 %s", temps_live ? "" : "旧值 · ", hn);
-    set_txt(s_ui.temp_note2, "%d 路 · ≥%.0f°C 关注 %d · ≥%.0f°C 高温 %d",
-            st->ntemps, (double)UK_TEMP_WARM, warn, (double)UK_TEMP_DANGER, danger);
-    }
+}
+
+static void layout_p1(bool refreshed)
+{
+    if (!refreshed) storage_layout();
+}
+
+static void layout_p2(bool refreshed)
+{
+    (void)refreshed;
+    network_layout();
+    network_pool_layout();
+}
+
+static void layout_p3(bool refreshed)
+{
+    if (!refreshed) system_layout();
+}
+
+static void layout_p4(bool refreshed)
+{
+    (void)refreshed;
+    pool_layout(&s_p4_n, &s_p4_w, &s_p4_h, s_ui.temp_blk_made,
+                s_ui.temp_pool, UK_ENTITY_MIN_WIDTH, false, NULL);
+    /* 池刚给每块分了宽度：展开的通道网格跟着重算列数（池列数变了块宽就变）。 */
+    for (int i = 0; i < s_ui.temp_blk_made; i++) temp_grid_relayout(&s_ui.temp_blk[i]);
+}
+
+static bool warm_p1(int count[3])
+{
+    count[0] = overview_readable(&s_st, "vols") ? s_st.nvols : 0;
+    count[1] = overview_readable(&s_st, "raid") ? s_st.nraid : 0;
+    count[2] = overview_readable(&s_st, "disks") ? s_st.ndisks : 0;
+    return true;
+}
+
+static bool warm_p3(int count[3])
+{
+    count[0] = s_st.ever_ok ? s_st.ndocker : 0;
+    count[1] = s_st.ntemps;
+    count[2] = s_st.nalerts;
+    return true;
+}
+
+static bool warm_p4(int count[3])
+{
+    count[0] = s_st.ntemps;
+    return true;
 }
 
 static void refresh_p5(const fnos_status_t *st, const health_summary_t *health)
@@ -6543,48 +6628,48 @@ static void refresh_p5(const fnos_status_t *st, const health_summary_t *health)
     const int running = health->running;
     const char *why = st->online ? NULL : link_reason(st);
     if (s_ui.alert_page_note) {
-    const int *cnt = health->alerts;
-    /* 行数按“过滤后真正要显示的事件”算：之前用 total 增删、用 k 填充，
-       两套计数不同源时会多出旧行或漏填。 */
-    int shown = 0;
-    for (int i = 0; i < st->nalerts; i++) {
-        if (!s_scope[5] || alert_group_of(st->alerts[i].lv) == (int)s_scope[5] - 1) shown++;
-    }
-    uint32_t have = lv_obj_get_child_count(s_ui.alert_list);
-    while (have < (uint32_t)shown) { alert_row_make(s_ui.alert_list); have++; }
-    while (have > (uint32_t)shown) { lv_obj_delete(lv_obj_get_child(s_ui.alert_list, have - 1)); have--; }
-    int k = 0;
-    for (int g = 0; g < 3; g++) {
-        if (s_scope[5] && s_scope[5] != (unsigned)g + 1) continue;
+        const int *cnt = health->alerts;
+        /* 行数按“过滤后真正要显示的事件”算：之前用 total 增删、用 k 填充，
+           两套计数不同源时会多出旧行或漏填。 */
+        int shown = 0;
         for (int i = 0; i < st->nalerts; i++) {
-            if (alert_group_of(st->alerts[i].lv) != g) continue;
-            lv_obj_t *row = lv_obj_get_child(s_ui.alert_list, k++);
-            if (!row) break;
-            alert_row_fill(row, &st->alerts[i], st->online);
+            if (!s_scope[5] || alert_group_of(st->alerts[i].lv) == (int)s_scope[5] - 1) shown++;
         }
-    }
-    if (!st->ever_ok) set_txt(s_ui.alert_page_note, "%s", why ? why : "等待采集端 · 尚无有效快照");
-    else if (!st->online) set_txt(s_ui.alert_page_note, "采集端离线 · 严重 %d · 警告 %d · 提示 %d", cnt[0], cnt[1], cnt[2]);
-    else set_txt(s_ui.alert_page_note, "严重 %d · 警告 %d · 提示 %d", cnt[0], cnt[1], cnt[2]);
-    if (st->source_dropped) {
-        set_txt(s_ui.alert_page_note, "%s · 采集端省略 %d 项 · 请检查采集限制",
-                !st->online ? "采集端离线" : "采集不完整", st->source_dropped);
-    }
-    int matches = shown;
-    show(s_ui.alert_page_empty, matches == 0);
-    lv_obj_t *empty_label = lv_obj_get_child(s_ui.alert_page_empty, 0);
-    set_txt(empty_label, "%s", s_scope[5] && st->nalerts ? "此等级暂无事件 · 选择全部查看" : "暂无告警事件");
-    alert_health_sync(st, running);
+        uint32_t have = lv_obj_get_child_count(s_ui.alert_list);
+        while (have < (uint32_t)shown) { alert_row_make(s_ui.alert_list); have++; }
+        while (have > (uint32_t)shown) { lv_obj_delete(lv_obj_get_child(s_ui.alert_list, have - 1)); have--; }
+        int k = 0;
+        for (int g = 0; g < 3; g++) {
+            if (s_scope[5] && s_scope[5] != (unsigned)g + 1) continue;
+            for (int i = 0; i < st->nalerts; i++) {
+                if (alert_group_of(st->alerts[i].lv) != g) continue;
+                lv_obj_t *row = lv_obj_get_child(s_ui.alert_list, k++);
+                if (!row) break;
+                alert_row_fill(row, &st->alerts[i], st->online);
+            }
+        }
+        if (!st->ever_ok) set_txt(s_ui.alert_page_note, "%s", why ? why : "等待采集端 · 尚无有效快照");
+        else if (!st->online) set_txt(s_ui.alert_page_note, "采集端离线 · 严重 %d · 警告 %d · 提示 %d", cnt[0], cnt[1], cnt[2]);
+        else set_txt(s_ui.alert_page_note, "严重 %d · 警告 %d · 提示 %d", cnt[0], cnt[1], cnt[2]);
+        if (st->source_dropped) {
+            set_txt(s_ui.alert_page_note, "%s · 采集端省略 %d 项 · 请检查采集限制",
+                    !st->online ? "采集端离线" : "采集不完整", st->source_dropped);
+        }
+        int matches = shown;
+        show(s_ui.alert_page_empty, matches == 0);
+        lv_obj_t *empty_label = lv_obj_get_child(s_ui.alert_page_empty, 0);
+        set_txt(empty_label, "%s", s_scope[5] && st->nalerts ? "此等级暂无事件 · 选择全部查看" : "暂无告警事件");
+        alert_health_sync(st, running);
     }
 }
 
 static const page_ops_t PAGE_OPS[FNOS_UI_PAGE_COUNT] = {
-    [0] = { build_p0, refresh_p0 },   /* 总览 */
-    [1] = { build_p1, refresh_p1 },   /* 存储 */
-    [2] = { build_p2, refresh_p2 },   /* 网络 */
-    [3] = { build_p3, refresh_p3 },   /* 系统 */
-    [4] = { build_p4, refresh_p4 },   /* 温度：全部传感器通道 */
-    [5] = { build_p5, refresh_p5 },   /* 告警：按严重度分组的全部事件 */
+    [0] = { build_p0, refresh_p0, NULL,      NULL },     /* 总览 */
+    [1] = { build_p1, refresh_p1, layout_p1, warm_p1 }, /* 存储 */
+    [2] = { build_p2, refresh_p2, layout_p2, NULL },     /* 网络 */
+    [3] = { build_p3, refresh_p3, layout_p3, warm_p3 }, /* 系统 */
+    [4] = { build_p4, refresh_p4, layout_p4, warm_p4 }, /* 温度：全部传感器通道 */
+    [5] = { build_p5, refresh_p5, NULL,      NULL },     /* 告警：按严重度分组的全部事件 */
 };
 
 static void refresh_body(int page, const fnos_status_t *st, const health_summary_t *health)
@@ -6900,14 +6985,12 @@ static void network_prep(void)
         lv_obj_set_height(s_net_staged, LV_SIZE_CONTENT);
         uk_pool_stretch(s_net_staged, false);
         lv_obj_update_layout(s_net_stage);   /* 先把母体/池宽解出来 */
-        s_net_cols = 0;
         s_net_reflow = false;
     }
     if (s_net_stage) {                      /* 行数变了，预测列宽跟着变；壳按新列宽建 */
-        int32_t cols = 0, row_w = 0;
-        uk_pool_measure(s_ui.net_pool, want, &cols, &row_w);
-        if (s_net_cols > 0 && cols != s_net_cols) s_net_reflow = true;
-        s_net_cols = cols;
+        int32_t row_w = 0;
+        /* 池记住预测列数，只在它变了时说一声；这里的 reflow 只是“待收口”标记。 */
+        if (uk_pool_measure_changed(s_ui.net_pool, want, &row_w)) s_net_reflow = true;
         s_net_col_w = row_w;
     }
     const int before = s_ui.net_made;
@@ -7487,18 +7570,7 @@ static void page_layout(int idx)
 #endif
     }
     lv_obj_update_layout(s_ui.page[idx]);
-    if (idx == 1 && !refreshed) {
-        storage_layout();
-    } else if (idx == 2) {
-        network_layout();
-        network_pool_layout();
-    } else if (idx == 3 && !refreshed) {
-        system_layout();
-    } else if (idx == 4) {
-    pool_layout(&s_p4_n, &s_p4_w, &s_p4_h, s_ui.temp_blk_made, s_ui.temp_pool, UK_ENTITY_MIN_WIDTH, false, NULL);
-    /* 池刚给每块分了宽度：展开的通道网格跟着重算列数（池列数变了块宽就变）。 */
-    for (int i = 0; i < s_ui.temp_blk_made; i++) temp_grid_relayout(&s_ui.temp_blk[i]);
-    }
+    if (PAGE_OPS[idx].layout) PAGE_OPS[idx].layout(refreshed);
     lv_obj_update_layout(s_ui.page[idx]);
 #ifdef CONFIG_FNOS_UI_PERF_BENCH
     fnos_perf_note_ui_stage(FNOS_PERF_PAGE_LAYOUT, (uint32_t)(esp_timer_get_time() - layout_us));
@@ -7513,16 +7585,7 @@ static void pages_warm(void)
     int32_t height = lv_obj_get_content_height(s_ui.viewport);
     for (int idx = 1; idx < FNOS_UI_PAGE_COUNT; idx++) {
         int count[3] = {0};
-        if (idx == 1) {
-            count[0] = overview_readable(&s_st, "vols") ? s_st.nvols : 0;
-            count[1] = overview_readable(&s_st, "raid") ? s_st.nraid : 0;
-            count[2] = overview_readable(&s_st, "disks") ? s_st.ndisks : 0;
-        } else if (idx == 3) {
-            count[0] = s_st.ever_ok ? s_st.ndocker : 0;
-            count[1] = s_st.ntemps; count[2] = s_st.nalerts;
-        } else if (idx == 4) {
-            count[0] = s_st.ntemps;
-        } else continue;
+        if (!PAGE_OPS[idx].warm || !PAGE_OPS[idx].warm(count)) continue;
         if (prepared[idx].ready && prepared[idx].width == width && prepared[idx].height == height &&
             !memcmp(prepared[idx].count, count, sizeof count)) continue;
         /* A single UI task resolves offscreen geometry before returning to the
@@ -8088,13 +8151,24 @@ static void shot_request(fnos_shot_t kind)
     atomic_store(&s_shot_req,kind);                           // 只置标志，落地在 ui_tick
 }
 
+/* 截图的等待是模块内部细节：主机睡 2 ms；设备上让出一个 tick，别用 usleep 的忙等
+   （IDF 在 tick 周期以下用 esp_rom_delay_us，2 ms 会把 CPU 占满整个等待窗口）。 */
+static uint32_t shot_wait_step(void)
+{
+#ifdef ESP_PLATFORM
+    vTaskDelay(1);
+    return (uint32_t)portTICK_PERIOD_MS;
+#else
+    usleep(2000);
+    return 2U;
+#endif
+}
+
 bool fnos_ui_shot_take(fnos_shot_t kind, const uint8_t **px, int *w, int *h, uint32_t timeout_ms)
 {
-    /* 等多久、怎么等是截图的实现细节：页面快照等下一帧，numbers 系列要攒 4.5 s/12 s
-       的帧窗口。2 ms 睡轮询而不是信号量 —— 等的是 10 ms 级的数据节拍，这点偏差对
-       秒级预算没有意义，而本文件同时被主机预览编译，不值得为它拖进 FreeRTOS。 */
     shot_request(kind);
-    for (uint32_t waited = 0; !shot_done() && waited < timeout_ms; waited += 2) usleep(2000);
+    for (uint32_t waited = 0; !shot_done() && waited < timeout_ms; )
+        waited += shot_wait_step();
     const uint8_t *p = shot_pixels(w, h);
     if (px) *px = p;
     return p != NULL;

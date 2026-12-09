@@ -11,6 +11,7 @@
 #include "fnos_perf.h"
 #include "fnos_wifi_store.h"
 #include "fnos_ui.h"
+#include "fnos_ui_host.h"
 #include "fnos_data.h"
 
 #include <stdio.h>

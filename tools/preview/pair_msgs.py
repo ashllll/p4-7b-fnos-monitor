@@ -23,29 +23,33 @@ STATES = ("UNPROVISIONED", "FETCHING", "CONFIRM", "PAIRING", "PROVISIONED", "FAI
 def main():
     src_path, out_path = sys.argv[1], sys.argv[2]
     src = Path(src_path).read_text(encoding="utf-8")
-    pairs = re.findall(r'set_view(?:_locked)?\(\s*FNOS_PAIR_(\w+)\s*,\s*"((?:[^"\\]|\\.)*)"', src)
+    # 第三个参数是失败原因（FNOS_PAIR_FAULT_*）；没有就按 NONE 处理。
+    pairs = re.findall(
+        r'set_view(?:_locked)?(?:_fault)?\(\s*FNOS_PAIR_(\w+)\s*,\s*"((?:[^"\\]|\\.)*)"'
+        r'(?:\s*,\s*FNOS_PAIR_FAULT_(\w+))?', src)
     seen, rows = set(), []
-    for st, msg in pairs:
+    for st, msg, fault in pairs:
         if st not in STATES:
             print(f"✗ 出现了没见过的状态 FNOS_PAIR_{st}，pair_msgs.py 要跟着改")
             return 1
-        if (st, msg) in seen:
+        fault = fault or "NONE"
+        if (st, msg, fault) in seen:
             continue
-        seen.add((st, msg))
-        rows.append((st, msg))
+        seen.add((st, msg, fault))
+        rows.append((st, msg, fault))
     if not rows:
         print("✗ 一条 set_view 消息都没抠到 —— 提取规则和源码对不上了")
         return 1
     # 只查"一条都没有"不够（审计 M37）：某个状态的字面量被改写、正则不再命中时，
     # rows 会静默变短、PAIR_MSG_COUNT 跟着变小，生成出来的表看着一切正常，
     # 而设备端少一条提示语没人发现。
-    used = {s for s, _ in rows}
+    used = {s for s, _, _ in rows}
     unexplained = []
     for s in sorted(set(STATES) - used):
         # 例外条件不是"我觉得它不用文案"，而是**源码里根本没有给这个状态配文案的入口**：
         # 既没有 set_view/set_view_locked，也没有直接状态赋值时，才可列为不可达。
         # FETCHING 现在有同锁入队入口与消息，必须参与提取和逐条分支审计。
-        entry = (re.search(r"set_view(?:_locked)?\(\s*FNOS_PAIR_%s\b" % s, src)
+        entry = (re.search(r"set_view(?:_locked)?(?:_fault)?\(\s*FNOS_PAIR_%s\b" % s, src)
                  or re.search(r"=\s*FNOS_PAIR_%s\s*;" % s, src))
         if entry:
             unexplained.append(s)
@@ -56,16 +60,17 @@ def main():
     idle = sorted(set(STATES) - used - set(unexplained))
     if idle:
         print("（%s 在源码里本来就没有 set_view 文案入口，不算遗漏）" % "、".join(idle))
-    body = "\n".join('    {FNOS_PAIR_%s, "%s"},' % (s, m.replace('"', '\\"'))
-                     for s, m in rows)
+    body = "\n".join('    {FNOS_PAIR_%s, FNOS_PAIR_FAULT_%s, "%s"},'
+                     % (s, f, m.replace('"', '\\"'))
+                     for s, m, f in rows)
     Path(out_path).write_text(
         "/* 由 tools/preview/pair_msgs.py 从 components/fnos_monitor/fnos_pair.c 生成，不要手改。\n"
         " * 设备端每一条会显示给用户的配对消息（%d 条）。 */\n"
         "#define PAIR_MSG_COUNT %d\n"
-        "static const struct { int state; const char *msg; } PAIR_MSGS[PAIR_MSG_COUNT] = {\n%s\n};\n"
+        "static const struct { int state; int fault; const char *msg; } PAIR_MSGS[PAIR_MSG_COUNT] = {\n%s\n};\n"
         % (len(rows), len(rows), body))
     by_state = {}
-    for s, _ in rows:
+    for s, _, _ in rows:
         by_state[s] = by_state.get(s, 0) + 1
     print("抠出 %d 条配对消息：%s" % (len(rows),
           "、".join("%s×%d" % (k, v) for k, v in sorted(by_state.items()))))

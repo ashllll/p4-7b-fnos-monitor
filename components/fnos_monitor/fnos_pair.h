@@ -53,10 +53,68 @@ typedef enum {
     FNOS_PAIR_STEP_FAILED,          // 上一次尝试失败，可重试
 } fnos_pair_step_t;
 
+// 失败原因与用户文案分开：advice 由原因决定，不再从 msg 里 strstr 认字。
+typedef enum {
+    FNOS_PAIR_FAULT_NONE = 0,
+    FNOS_PAIR_FAULT_STORAGE,        // NVS 写入/擦除失败
+    FNOS_PAIR_FAULT_RESOURCE,       // 内存或证书长度不够
+    FNOS_PAIR_FAULT_TOKEN,          // NAS 发的令牌超出本机上限
+} fnos_pair_fault_t;
+
+// 当前步骤接受的输入。UI 只按它开关控件，不再自己按 stage 推导。
+enum {
+    FNOS_PAIR_ACCEPT_CODE    = 1u << 0,
+    FNOS_PAIR_ACCEPT_CONFIRM = 1u << 1,
+    FNOS_PAIR_ACCEPT_CANCEL  = 1u << 2,
+    FNOS_PAIR_ACCEPT_FORGET  = 1u << 3,
+};
+
+static inline fnos_pair_step_t fnos_pair_step_of(fnos_pair_state_t state)
+{
+    switch (state) {
+    case FNOS_PAIR_FETCHING:
+    case FNOS_PAIR_PAIRING:     return FNOS_PAIR_STEP_BUSY;
+    case FNOS_PAIR_CONFIRM:     return FNOS_PAIR_STEP_CONFIRM;
+    case FNOS_PAIR_PROVISIONED: return FNOS_PAIR_STEP_DONE;
+    case FNOS_PAIR_FAILED:      return FNOS_PAIR_STEP_FAILED;
+    default:                    return FNOS_PAIR_STEP_ENTER_CODE;
+    }
+}
+
+static inline uint8_t fnos_pair_step_accepts(fnos_pair_step_t step, bool provisioned)
+{
+    switch (step) {
+    case FNOS_PAIR_STEP_ENTER_CODE: return FNOS_PAIR_ACCEPT_CODE | FNOS_PAIR_ACCEPT_CANCEL |
+                                           (provisioned ? FNOS_PAIR_ACCEPT_FORGET : 0);
+    case FNOS_PAIR_STEP_CONFIRM:    return FNOS_PAIR_ACCEPT_CONFIRM | FNOS_PAIR_ACCEPT_CANCEL;
+    case FNOS_PAIR_STEP_DONE:       return FNOS_PAIR_ACCEPT_CANCEL | FNOS_PAIR_ACCEPT_FORGET;
+    case FNOS_PAIR_STEP_FAILED:     return FNOS_PAIR_ACCEPT_CODE | FNOS_PAIR_ACCEPT_CANCEL |
+                                           (provisioned ? FNOS_PAIR_ACCEPT_FORGET : 0);
+    case FNOS_PAIR_STEP_BUSY:       return FNOS_PAIR_ACCEPT_CANCEL;
+    default:                        return FNOS_PAIR_ACCEPT_CANCEL;
+    }
+}
+
+static inline const char *fnos_pair_advice_for(fnos_pair_fault_t fault)
+{
+    switch (fault) {
+    case FNOS_PAIR_FAULT_STORAGE:
+        return "本地保存失败：重启设备并检查存储，再重新配对";
+    case FNOS_PAIR_FAULT_RESOURCE:
+        return "本地资源不足：重启设备；证书过长请在 NAS 更换后重试";
+    case FNOS_PAIR_FAULT_TOKEN:
+        return "令牌过长：请在 NAS 重新生成配对码后重试";
+    default:
+        return "";
+    }
+}
+
 // UI 侧只读快照（每帧读一次，内部加锁复制）
 typedef struct {
     fnos_pair_state_t state;
-    fnos_pair_step_t  step;         // state 的呈现投影（见 set_view_locked）
+    fnos_pair_step_t  step;         // state 的呈现投影（见 fnos_pair_step_of）
+    uint8_t accepts;                // 本步骤接受的输入（见 fnos_pair_step_accepts）
+    fnos_pair_fault_t fault;        // 失败原因；advice 由它决定，不从 msg 反推
     char msg[112];                  // 给用户看的一行：进度或失败原因
     char advice[96];                // 失败时该怎么办（本模块按失败原因给；空 = 无建议）
     char fingerprint[FNOS_PAIR_FP_MAX];

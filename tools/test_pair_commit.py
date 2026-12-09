@@ -93,6 +93,7 @@ static bool nvs_wipe(void) {
     memset(&persisted, 0, sizeof persisted); return true;
 }
 static void set_view(fnos_pair_state_t state, const char *msg) { (void)msg; view=state; }
+static void set_view_fault(fnos_pair_state_t state, const char *msg, fnos_pair_fault_t fault) { (void)msg; (void)fault; view=state; }
 '''
 MAIN = r'''
 static void reset(void) {

@@ -2,6 +2,7 @@
 """Production history merge/cursor tests. Anonymous input, actual pthread lock, no device."""
 from pathlib import Path
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -244,7 +245,13 @@ int main(void) {
 def range_test():
  ui=(ROOT/'components/fnos_monitor/fnos_ui.c').read_text()
  def piece(a,b):
-  start=ui.index(a.lstrip());return ui[start:ui.index(b.lstrip(),start)]
+  # Match by token sequence so a refactor's reindentation cannot hide the anchor.
+  def find(text,at=0):
+   pat=re.compile(r'\s+'.join(re.escape(tok) for tok in text.split()))
+   m=pat.search(ui,at)
+   assert m,text[:60]
+   return m
+  return ui[find(a).start():find(b,find(a).start()).start()]
  network=piece('        int32_t peak_tx = chart_peak(s_ui.tr_net, 0);','        chart_range_note(s_ui.tr_net);')
  helper=''
  if 'static int32_t network_chart_max(' in ui:

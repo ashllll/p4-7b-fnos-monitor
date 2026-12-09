@@ -406,6 +406,7 @@ static fnos_pair_state_t s_pair_state = FNOS_PAIR_UNPROVISIONED;
 /* 真机上过了重启、旧固件配过的板子：凭据还在、指纹没存 —— 卡片必须还有话说 */
 static bool s_pair_no_fp;
 static char s_pair_msg[112];
+static fnos_pair_fault_t s_pair_fault;
 static uint32_t s_pair_gen;
 
 /* SHA-256 的假指纹：固定值，只为看排版（真机上这个值是证书字节算出来的）*/
@@ -429,25 +430,14 @@ uint32_t fnos_pair_active_gen(fnos_pair_cfg_t *out)
     fnos_pair_active(out);
     return s_pair_gen;
 }
-/* 桩件必须和 fnos_pair.c 的 pair_step() 给出同一套步骤（预览链接不到真模块，
-   量的是 fnos_pair.c:260 附近的同一个 switch）。改阶段划分时两边一起改。 */
-static fnos_pair_step_t pair_step_of(fnos_pair_state_t state)
-{
-    switch (state) {
-    case FNOS_PAIR_FETCHING:
-    case FNOS_PAIR_PAIRING:    return FNOS_PAIR_STEP_BUSY;
-    case FNOS_PAIR_CONFIRM:    return FNOS_PAIR_STEP_CONFIRM;
-    case FNOS_PAIR_PROVISIONED: return FNOS_PAIR_STEP_DONE;
-    case FNOS_PAIR_FAILED:     return FNOS_PAIR_STEP_FAILED;
-    default:                   return FNOS_PAIR_STEP_ENTER_CODE;
-    }
-}
-
 void fnos_pair_view(fnos_pair_view_t *out)
 {
     memset(out, 0, sizeof *out);
     out->state = s_pair_state;
-    out->step = pair_step_of(s_pair_state);
+    out->step = fnos_pair_step_of(s_pair_state);
+    out->accepts = fnos_pair_step_accepts(out->step, s_pair_state == FNOS_PAIR_PROVISIONED);
+    out->fault = s_pair_fault;
+    snprintf(out->advice, sizeof out->advice, "%s", fnos_pair_advice_for(s_pair_fault));
     out->port = 8798;
     snprintf(out->host, sizeof out->host, "%s", "<NAS_IP>");
     /* 没配过对时，真机 fnos_pair_init() 会把 msg 写成"未配对：用编译期默认地址"。
@@ -461,16 +451,6 @@ void fnos_pair_view(fnos_pair_view_t *out)
     } else {
         snprintf(out->msg, sizeof out->msg, "%s", "未配对：用编译期默认地址");
     }
-    /* 失败建议的分派与 fnos_pair.c:268 同一个规矩：桩件给不出 advice，
-       预览就测不到"失败时屏幕上到底写了什么"。 */
-    if (s_pair_state == FNOS_PAIR_FAILED && s_pair_msg[0]) {
-        if (strstr(s_pair_msg, "NVS") || strstr(s_pair_msg, "写入") || strstr(s_pair_msg, "存储器"))
-            snprintf(out->advice, sizeof out->advice,
-                     "本地保存失败：重启设备并检查存储，再重新配对");
-        else if (strstr(s_pair_msg, "内存") || strstr(s_pair_msg, "装不下"))
-            snprintf(out->advice, sizeof out->advice,
-                     "本地资源不足：重启设备；证书过长请在 NAS 更换后重试");
-    }
     if (s_pair_state == FNOS_PAIR_CONFIRM || s_pair_state == FNOS_PAIR_PROVISIONED) {
         out->tls = true;
         if (!s_pair_no_fp) snprintf(out->fingerprint, sizeof out->fingerprint, "%s", FAKE_FP);
@@ -480,6 +460,7 @@ void fnos_pair_view(fnos_pair_view_t *out)
 }
 void fnos_pair_begin(const char *code)
 {
+    s_pair_fault = FNOS_PAIR_FAULT_NONE;
     snprintf(s_pair_msg, sizeof s_pair_msg, "已取回证书，正在等你就指纹表态（配对码 %s）", code);
     s_pair_state = FNOS_PAIR_CONFIRM;
 }
@@ -487,16 +468,19 @@ void fnos_pair_confirm(bool accept)
 {
     if (!accept) {
         s_pair_state = FNOS_PAIR_UNPROVISIONED;
+        s_pair_fault = FNOS_PAIR_FAULT_NONE;
         snprintf(s_pair_msg, sizeof s_pair_msg, "%s", "已取消：指纹没核对过，什么都没保存");
         return;
     }
     s_pair_state = FNOS_PAIR_PROVISIONED;
+    s_pair_fault = FNOS_PAIR_FAULT_NONE;
     s_pair_gen++;
     snprintf(s_pair_msg, sizeof s_pair_msg, "%s", "配对成功，令牌与证书已保存");
 }
 void fnos_pair_forget(void)
 {
     s_pair_state = FNOS_PAIR_UNPROVISIONED;
+    s_pair_fault = FNOS_PAIR_FAULT_NONE;
     s_pair_gen++;
     snprintf(s_pair_msg, sizeof s_pair_msg, "%s", "已解除配对，回到编译期默认参数");
 }
@@ -692,10 +676,14 @@ static void preview_publish(fnos_status_t *st)
             if (!strcmp(st->mods[i].name, "cpu")) cpu_live = !strcmp(st->mods[i].status, "ok");
             if (!strcmp(st->mods[i].name, "net")) net_live = !strcmp(st->mods[i].status, "ok");
         }
-        fnos_readout_accept(&readout, st, !online,
-                            cpu_live ? st->cpu.pct : NAN,
-                            net_live ? st->net.rx_kbs : NAN,
-                            net_live ? st->net.tx_kbs : NAN);
+        fnos_sample_t sample = {
+            .cpu = cpu_live ? st->cpu.pct : NAN,
+            .mem = NAN,
+            .rx_kbs = net_live ? st->net.rx_kbs : NAN,
+            .tx_kbs = net_live ? st->net.tx_kbs : NAN,
+            .temp_max = NAN,
+        };
+        fnos_readout_accept(&readout, st, !online, &sample);
     }
     online = st->online;
     st->readout = fnos_readout_readings(&readout.window);
@@ -4500,6 +4488,7 @@ static void verify_pair_messages(void)
     int shown = 0;
     for (int i = 0; i < PAIR_MSG_COUNT; i++) {
         s_pair_state = (fnos_pair_state_t)PAIR_MSGS[i].state;
+        s_pair_fault = (fnos_pair_fault_t)PAIR_MSGS[i].fault;
         snprintf(s_pair_msg, sizeof s_pair_msg, "%s", PAIR_MSGS[i].msg);
         vtick_advance(500);               /* 走一遍真实的刷新路径（ui_tick 挂在这上面） */
         lv_timer_handler();
@@ -4527,6 +4516,7 @@ static void verify_pair_messages(void)
     printf("checks: %d pairing state/message cases audited with visible branch assertions PASS\n", shown);
     /* 留一张 FAILED 的样张：这条分支以前从来没有出现在任何图里 */
     s_pair_state = FNOS_PAIR_FAILED;
+    s_pair_fault = FNOS_PAIR_FAULT_STORAGE;
     snprintf(s_pair_msg, sizeof s_pair_msg, "%s", "配对成功但写入 NVS 失败");
     vtick_advance(500);
     lv_timer_handler();
@@ -5019,11 +5009,13 @@ static void verify_pairing(void)
     lv_obj_get_coords(key, &kr); lv_obj_get_coords(key_label, &lr);
     assert(abs((kr.y1 + kr.y2) - (lr.y1 + lr.y2)) <= 2);
     s_pair_state = FNOS_PAIR_FETCHING;
+    s_pair_fault = FNOS_PAIR_FAULT_NONE;
     snprintf(s_pair_msg, sizeof s_pair_msg, "%s", "正在从 NAS 取证书…");
     vtick_advance(500); lv_timer_handler();
     snapshot("07-pair-busy");
     assert(!visible_text(lv_screen_active(), "配对码"));
     s_pair_state = FNOS_PAIR_UNPROVISIONED;
+    s_pair_fault = FNOS_PAIR_FAULT_NONE;
     s_pair_msg[0] = 0;
     vtick_advance(500); lv_timer_handler();
 
