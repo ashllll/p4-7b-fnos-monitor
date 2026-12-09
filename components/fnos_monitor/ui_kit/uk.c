@@ -808,6 +808,28 @@ int32_t uk_pool_width_cols(lv_obj_t *pool)
     return cols;
 }
 
+/* 行宽只由池宽、列数与列距决定。预测（uk_pool_measure）与实际布局共用这一处，
+   否则两处各算一遍，改一处另一处就开始漂。 */
+static int32_t pool_row_w(lv_obj_t *pool, int32_t cols)
+{
+    int32_t w = lv_obj_get_content_width(pool);
+    int32_t gap = lv_obj_get_style_pad_column(pool, 0);
+    if (cols < 1) cols = 1;
+    return w > 0 ? (w - gap * (cols - 1)) / cols : 0;
+}
+
+/* 这个池在 want 行以内会拿到的列数与行宽；池可以还是空的（预建母体里按宽度解）。 */
+void uk_pool_measure(lv_obj_t *pool, int32_t want, int32_t *out_cols, int32_t *out_row_w)
+{
+    int32_t cols = pool ? uk_pool_width_cols(pool) : 0;
+    if (cols < 1) cols = 1;
+    if (want > 0 && cols > want) cols = want;
+    int32_t rw = pool ? pool_row_w(pool, cols) : 0;
+    if (rw < 1) rw = pool ? lv_obj_get_content_width(pool) : 0;
+    if (out_cols) *out_cols = cols;
+    if (out_row_w) *out_row_w = rw;
+}
+
 /* Row-major cards wrap at the available width. Counts and heights are data,
    and every item remains reachable through one vertical viewport. */
 void uk_pool_relayout(lv_obj_t *pool, int32_t min_col_w, bool data_fit, lv_obj_t *note)
@@ -835,7 +857,7 @@ void uk_pool_relayout(lv_obj_t *pool, int32_t min_col_w, bool data_fit, lv_obj_t
     if (cols_max<1) cols_max=1;
     if (n && cols_max>n) cols_max=n;
     if (cols_max<cols) cols_max=cols;
-    int32_t cw=(w-gap*(cols-1))/cols;
+    int32_t cw=pool_row_w(pool,cols);
     for (int32_t i=0;i<n;i++) {
         lv_obj_t *it=lv_obj_get_child(pool,i);
         lv_obj_remove_flag(it,LV_OBJ_FLAG_HIDDEN);
@@ -861,7 +883,7 @@ void uk_pool_relayout(lv_obj_t *pool, int32_t min_col_w, bool data_fit, lv_obj_t
         int32_t rows=(n+cols-1)/cols;
         if (rows*(row_h+base_gap)-base_gap<=h_avail) break;
         cols++;
-        cw=(w-gap*(cols-1))/cols;
+        cw=pool_row_w(pool,cols);
         for (int32_t i=0;i<n;i++) lv_obj_set_width(lv_obj_get_child(pool,i),cw);
         lv_obj_update_layout(pool);
         row_h=0;

@@ -170,6 +170,9 @@ int32_t uk_pool_shown(lv_obj_t *pool);
 int32_t uk_pool_cols(lv_obj_t *pool);
 /* Initial columns from resolved content widths, before fitting rows to height. */
 int32_t uk_pool_width_cols(lv_obj_t *pool);
+/* 这个池在 want 行以内会拿到的列数与行宽（want<=0 表示不按行数封顶）。
+   预测几何只有这一个入口：调用方别再自己拿池宽和列距算一遍。 */
+void uk_pool_measure(lv_obj_t *pool, int32_t want, int32_t *out_cols, int32_t *out_row_w);
 /* 预建池已按真实行数定好几何时，同步 uk 的列状态（只记状态，不动布局）。 */
 void uk_pool_note_cols(lv_obj_t *pool, int32_t cols);
 #ifdef FNOS_UI_TESTING

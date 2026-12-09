@@ -31,10 +31,24 @@ typedef struct {
     bool active, sync_next, single_step;
 } number_label_t;
 static bool motion_enabled = true;
-static bool presentation_gate_enabled = true;
-static bool presentation_batch_open = true;
-static bool presentation_batch_started;
-static uint32_t presentation_batch_at;
+/* 展示节拍：整屏读数在同一拍落地，所以状态是全局的一份。收成一个结构，
+   自检换绑自己的一份（beat_test_begin），不再逐字段 save/restore 生产状态。 */
+typedef struct { bool enabled, open, started; uint32_t at; } number_beat_t;
+static number_beat_t live_beat = { .enabled = true, .open = true };
+static number_beat_t *beat = &live_beat;
+#ifdef FNOS_UI_TESTING
+static number_beat_t test_beat;
+/* 自检借一条独立节拍：生产节拍原样留着，测试怎么折腾都碰不到它。 */
+static void beat_test_begin(void)
+{
+    test_beat = (number_beat_t){ .enabled = true, .open = true };
+    beat = &test_beat;
+}
+static void beat_test_end(void)
+{
+    beat = &live_beat;
+}
+#endif
 #define NUMBER_TRANSITION_MS LV_MIN(UK_NUMBER_MS,160U)
 static size_t layer_bytes;
 static uk_number_stats_t stats;
@@ -120,24 +134,23 @@ void uk_number_motion_enable(bool enabled)
 void uk_number_refresh_begin(void)
 {
 #if UK_NUMBER_PRESENT_MS == 0
-    presentation_batch_open=true;
+    beat->open=true;
 #else
-    if (!presentation_gate_enabled || UK_NUMBER_PRESENT_MS==0) {
-        presentation_batch_open=true;
+    if (!beat->enabled || UK_NUMBER_PRESENT_MS==0) {
+        beat->open=true;
         return;
     }
     uint32_t now=lv_tick_get();
-    presentation_batch_open=!presentation_batch_started ||
-        lv_tick_elaps(presentation_batch_at)>=UK_NUMBER_PRESENT_MS;
-    if (presentation_batch_open) {
-        presentation_batch_started=true;
-        presentation_batch_at=now;
+    beat->open=!beat->started || lv_tick_elaps(beat->at)>=UK_NUMBER_PRESENT_MS;
+    if (beat->open) {
+        beat->started=true;
+        beat->at=now;
     }
 #endif
 }
 bool uk_number_presentation_open(void)
 {
-    return !presentation_gate_enabled || UK_NUMBER_PRESENT_MS==0 || presentation_batch_open;
+    return !beat->enabled || UK_NUMBER_PRESENT_MS==0 || beat->open;
 }
 lv_obj_t *uk_number_label_create(lv_obj_t *parent)
 {
@@ -687,8 +700,8 @@ void uk_number_selfcheck(lv_obj_t *parent)
         lv_obj_delete(o);
         return;
     }
-    bool saved_gate=presentation_gate_enabled;
-    presentation_gate_enabled=false;
+    beat_test_begin();
+    test_beat.enabled=false;   /* 动效自身的回归不参与整屏节拍 */
     lv_obj_t *o=uk_number_label_create(parent);
     assert(o);
     lv_obj_set_style_text_font(o,UK_FONT_NUM_32,0);
@@ -814,9 +827,8 @@ void uk_number_selfcheck(lv_obj_t *parent)
         /* Zero explicitly opts out of the gate; the reduced profile returns above. */
         LV_LOG_USER("row/KPI retained regression: non-reduced motion and positive presentation beat required");
         assert(!UK_NUMBER_REDUCED && UK_NUMBER_MS>0 && UK_NUMBER_PRESENT_MS>0 && !uk_motion_reduced());
-        bool saved_batch_open=presentation_batch_open;
-        presentation_gate_enabled=true;
-        presentation_batch_open=true;
+        test_beat.enabled=true;
+        test_beat.open=true;
         lv_obj_t *readings[]={r->name2,r->val,k->sub,k->val};
         uk_row_set(r,"/vol1","11","11","MB/s",11,0,false);
         uk_kpi_set(k,"11","MB/s","11",11,false);
@@ -834,7 +846,7 @@ void uk_number_selfcheck(lv_obj_t *parent)
         for (unsigned i=0;i<sizeof readings/sizeof *readings;i++)
             assert(((number_label_t *)readings[i])->active);
         assert(lv_anim_count_running()==idle_anims+6); /* Four labels and two private meters. */
-        presentation_batch_open=false;
+        test_beat.open=false;
         assert(!uk_number_presentation_open());
         uk_row_set(r,"/vol1","13","13","MB/s",13,0,false);
         uk_kpi_set(k,"13","MB/s","13",13,false);
@@ -914,15 +926,12 @@ void uk_number_selfcheck(lv_obj_t *parent)
         uk_row_set(r,"/vol1","18","18","GB/s",18,0,true);
         uk_kpi_set(k,"18","GB/s","18",18,true);
         assert(lv_anim_count_running()==idle_anims); /* A settled target must not restart either meter. */
-        presentation_batch_open=saved_batch_open;
     } else LV_LOG_USER("row/KPI closed-gate regression not applicable: presentation beat disabled");
     lv_obj_delete(r->row); lv_free(r);
     lv_obj_delete(k->box); lv_free(k);
-    presentation_gate_enabled=saved_gate;
-    if (saved_gate && UK_NUMBER_PRESENT_MS>0) {
-        bool saved_batch_open=presentation_batch_open;
-        bool saved_batch_started=presentation_batch_started;
-        uint32_t saved_batch_at=presentation_batch_at;
+    if (UK_NUMBER_PRESENT_MS>0) {
+        /* 还原成"刚开一拍"的常态，再走节拍抗抖的回归。 */
+        test_beat=(number_beat_t){ .enabled=true, .open=true, .started=true, .at=lv_tick_get() };
         lv_obj_t *q=uk_number_label_create(parent), *q2=uk_number_label_create(parent);
         assert(q && q2);
         lv_obj_set_style_text_font(q,UK_FONT_NUM_32,0); lv_obj_set_width(q,200);
@@ -935,7 +944,7 @@ void uk_number_selfcheck(lv_obj_t *parent)
         assert(lv_obj_is_visible(bar) && lv_obj_is_visible(arc));
         uk_meter_set(bar,10*UK_METER_SCALE,true);
         uk_meter_set(arc,10*UK_METER_SCALE,true);
-        presentation_batch_open=false;
+        test_beat.open=false;
         uk_number_set_text(q,"10",true); /* First valid value, with no prefill. */
         uk_number_set_text(q,"11",true);
         uk_meter_set(bar,11*UK_METER_SCALE,true);
@@ -945,7 +954,7 @@ void uk_number_selfcheck(lv_obj_t *parent)
         uk_number_set_text(q,"10",false); lv_obj_update_layout(q);
         uk_number_set_text(q2,"20",false); lv_obj_update_layout(q2);
         number_label_t *qn=(number_label_t *)q, *qn2=(number_label_t *)q2;
-        presentation_batch_started=false;
+        test_beat.started=false;
         uk_number_refresh_begin();
         uk_number_set_text(q,"11",true);
         uk_number_set_text(q2,"21",true);
@@ -964,7 +973,7 @@ void uk_number_selfcheck(lv_obj_t *parent)
         assert(lv_arc_get_value(arc)==11*UK_METER_SCALE);
         assert(!qn->active && !qn2->active);
         assert(!strcmp(lv_label_get_text(q),"11") && !strcmp(lv_label_get_text(q2),"21"));
-        presentation_batch_at=lv_tick_get()-UK_NUMBER_PRESENT_MS;
+        test_beat.at=lv_tick_get()-UK_NUMBER_PRESENT_MS;
         uk_number_refresh_begin();
         uk_number_set_text(q,"13",true);
         uk_number_set_text(q2,"23",true);
@@ -977,7 +986,7 @@ void uk_number_selfcheck(lv_obj_t *parent)
         lv_obj_t *unit=lv_label_create(parent);
         assert(unit);
         uk_number_set_reading(q,unit,"950.0","KB/s",false);
-        presentation_batch_open=false;
+        test_beat.open=false;
         uk_number_set_reading(q,unit,"1.10","MB/s",true);
         assert(!strcmp(lv_label_get_text(q),"1.10") && !strcmp(lv_label_get_text(unit),"MB/s"));
         assert(qn->active && fabs(qn->origin.value-950.0/1024)<1e-6);
@@ -991,7 +1000,7 @@ void uk_number_selfcheck(lv_obj_t *parent)
         assert(!strcmp(lv_label_get_text(unit),"KB/s"));
         uk_number_set_reading(q,unit,"20","%",true);
         assert(!qn->active && !strcmp(lv_label_get_text(q),"20"));
-        presentation_batch_open=false;
+        test_beat.open=false;
         uk_meter_set(bar,0,false); uk_meter_set(arc,0,false);
         assert(lv_bar_get_value(bar)==0 && lv_arc_get_value(arc)==0);
         uk_meter_set(bar,21*UK_METER_SCALE,true);
@@ -1038,9 +1047,7 @@ void uk_number_selfcheck(lv_obj_t *parent)
         lv_obj_delete(bar);
         lv_obj_delete(arc);
         lv_obj_delete(q); lv_obj_delete(q2);
-        presentation_batch_open=saved_batch_open;
-        presentation_batch_started=saved_batch_started;
-        presentation_batch_at=saved_batch_at;
     }
+    beat_test_end();
 }
 #endif

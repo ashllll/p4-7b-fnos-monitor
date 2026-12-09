@@ -36,3 +36,47 @@ static inline float fnos_readout_average(const float *values, const uint32_t *in
     }
     return (float)((sum + (double)first * left) / FNOS_READOUT_WINDOW_MS);
 }
+
+/* One publication window: the accepted sample sits at head-1, ring slots also serve history. */
+typedef struct {
+    float cpu[FNOS_HIST_MAX], rx[FNOS_HIST_MAX], tx[FNOS_HIST_MAX];
+    uint32_t interval[FNOS_HIST_MAX];
+    int head;   /* next write slot */
+    int count;
+} fnos_readout_window_t;
+
+typedef struct { fnos_sample_clock_t clock; fnos_readout_window_t window; } fnos_readout_t;
+
+/* Returns the slot this sample landed in: the caller stores its other history fields there. */
+static inline int fnos_readout_push(fnos_readout_window_t *w, float cpu, float rx, float tx,
+                                    uint32_t interval)
+{
+    int slot = w->head;
+    w->cpu[slot] = cpu;
+    w->rx[slot] = rx;
+    w->tx[slot] = tx;
+    w->interval[slot] = interval;
+    w->head = (slot + 1) % FNOS_HIST_MAX;
+    if (w->count < FNOS_HIST_MAX) w->count++;
+    return slot;
+}
+
+/* The accepted slot, or -1 when this sample was already published. */
+static inline int fnos_readout_accept(fnos_readout_t *r, const fnos_status_t *s, bool restart,
+                                      float cpu, float rx, float tx)
+{
+    uint32_t interval;
+    if (!fnos_sample_accept(&r->clock, s, restart, &interval)) return -1;
+    return fnos_readout_push(&r->window, cpu, rx, tx, interval);
+}
+
+static inline fnos_readings_t fnos_readout_readings(const fnos_readout_window_t *w)
+{
+    int latest = (w->head + FNOS_HIST_MAX - 1) % FNOS_HIST_MAX;
+    return (fnos_readings_t){
+        .cpu = fnos_readout_average(w->cpu, w->interval, latest, w->count),
+        .rx = fnos_readout_average(w->rx, w->interval, latest, w->count),
+        .tx = fnos_readout_average(w->tx, w->interval, latest, w->count),
+        .interval_ms = w->count ? w->interval[latest] : 0,
+    };
+}

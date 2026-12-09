@@ -244,7 +244,7 @@ int main(void) {
 def range_test():
  ui=(ROOT/'components/fnos_monitor/fnos_ui.c').read_text()
  def piece(a,b):
-  start=ui.index(a);return ui[start:ui.index(b,start)]
+  start=ui.index(a.lstrip());return ui[start:ui.index(b.lstrip(),start)]
  network=piece('        int32_t peak_tx = chart_peak(s_ui.tr_net, 0);','        chart_range_note(s_ui.tr_net);')
  helper=''
  if 'static int32_t network_chart_max(' in ui:

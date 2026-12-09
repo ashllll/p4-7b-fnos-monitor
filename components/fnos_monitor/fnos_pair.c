@@ -243,11 +243,36 @@ static bool pair_cancelled(void)
     return cancelled;
 }
 
+// 内部状态 → 呈现步骤；"忙"的合并在这一处，调用方不必再推。
+static fnos_pair_step_t pair_step(fnos_pair_state_t state)
+{
+    switch (state) {
+    case FNOS_PAIR_FETCHING:
+    case FNOS_PAIR_PAIRING:    return FNOS_PAIR_STEP_BUSY;
+    case FNOS_PAIR_CONFIRM:    return FNOS_PAIR_STEP_CONFIRM;
+    case FNOS_PAIR_PROVISIONED:return FNOS_PAIR_STEP_DONE;
+    case FNOS_PAIR_FAILED:     return FNOS_PAIR_STEP_FAILED;
+    default:                   return FNOS_PAIR_STEP_ENTER_CODE;
+    }
+}
+
 // 调用方持状态锁；请求入队时也发布可达的忙状态与同源提示。
 static void set_view_locked(fnos_pair_state_t state, const char *msg)
 {
     s_view.state = state;
+    s_view.step = pair_step(state);
     snprintf(s_view.msg, sizeof(s_view.msg), "%s", msg ? msg : "");
+    /* 失败时该怎么办。按本模块自己写的失败原因分派 —— 别让 UI 去 strstr 认字。
+       "写入/存储器" 与 "内存/装不下" 覆盖了本文件里全部资源类失败文案。 */
+    s_view.advice[0] = 0;
+    if (state == FNOS_PAIR_FAILED && msg && *msg) {
+        if (strstr(msg, "NVS") || strstr(msg, "写入") || strstr(msg, "存储器"))
+            snprintf(s_view.advice, sizeof(s_view.advice),
+                     "本地保存失败：重启设备并检查存储，再重新配对");
+        else if (strstr(msg, "内存") || strstr(msg, "装不下"))
+            snprintf(s_view.advice, sizeof(s_view.advice),
+                     "本地资源不足：重启设备；证书过长请在 NAS 更换后重试");
+    }
     /* 重启之后 s_pend_fp 是空的，但 NVS 里的 s_cfg.fingerprint 还在 —— 不回落到它，
        "证书指纹"卡片在已配对态就只剩一个标题和一个地址（实机取样如此）。 */
     snprintf(s_view.fingerprint, sizeof(s_view.fingerprint), "%s",
@@ -278,15 +303,6 @@ static EXT_RAM_BSS_ATTR fnos_pair_cfg_t s_next;
 // 最近一次请求卡在哪一步（open / fetch_headers / read）。用户屏幕上原来只有一句
 // "证书或网络问题"，既分不清是哪一步，也没有可上报的错误码 —— 现场排查全靠猜。
 static char s_http_diag[96];
-
-const char *fnos_pair_last_http_diag(void)
-{
-    // 保留旧符号，但不能把 worker 正在改写的缓冲借给其他任务。
-    // 初始化尚未发布 worker 句柄时也拒绝借用。
-    TaskHandle_t owner = atomic_load(&s_task);
-    if (!owner || xTaskGetCurrentTaskHandle() != owner) return "";
-    return s_http_diag;
-}
 
 // 探针要先于定义处使用 http_oneshot（它在本文件后面）
 static bool http_oneshot(bool post, const char *url, const char *body, const char *cert_pem,
@@ -1082,6 +1098,7 @@ void fnos_pair_init(void)
         snprintf(s_view.msg, sizeof(s_view.msg), "%s",
                  !loaded ? "配对失败，请重试" :
                  (s_provisioned ? "已配对" : "未配对：用编译期默认地址"));
+        s_view.step = pair_step(s_view.state);
         snprintf(s_view.host, sizeof(s_view.host), "%s", s_cfg.host);
         s_view.port = s_cfg.port;
         s_view.tls = s_cfg.tls;
@@ -1157,6 +1174,7 @@ void fnos_pair_view(fnos_pair_view_t *out)
     } else {
         memset(out, 0, sizeof(*out));
         out->state = FNOS_PAIR_FAILED;
+        out->step = FNOS_PAIR_STEP_FAILED;
     }
 }
 
@@ -1229,6 +1247,7 @@ void fnos_pair_confirm(bool accept)
     s_accept = accept;
     s_act = ACT_CONFIRM;
     s_view.state = accept ? FNOS_PAIR_PAIRING : FNOS_PAIR_UNPROVISIONED;
+    s_view.step = pair_step(s_view.state);
     xSemaphoreGive(s_lock);
     xTaskNotifyGive(s_task);
 }

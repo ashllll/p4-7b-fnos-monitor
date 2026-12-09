@@ -81,6 +81,7 @@ static esp_err_t esp_event_handler_register(esp_event_base_t base, int32_t id,
     return seq == event_register_fail_at ? -1 : 0;
 }
 static atomic_bool s_online, s_configured, s_scan_done, s_scan_want, s_scan_busy, s_scan_failed, s_connect_wanted, s_reassociate;
+static atomic_uint s_link_gen;          /* 链路代次（fnos_net.c 新增全局，挂具同步声明） */
 static int64_t s_scan_started_us;   /* 审计 B28：watchdog 基准（fnos_net.c 新增全局，挂具同步声明） */
 static bool s_started = true;
 static _Atomic uint8_t s_wifi_retry_count;
@@ -94,12 +95,11 @@ static int esp_wifi_disconnect(void) { disconnect_calls++; return 0; }
 static wifi_config_t captured;
 static int esp_wifi_set_config(int i, wifi_config_t *c) { (void)i; captured=*c; return config_rc; }
 static void wifi_schedule_retry(void);
-static void mark_offline(void) { s_online = false; }
 static const char *reason_text(uint8_t r) { (void)r; return "disconnect"; }
 static void esp_ip4addr_ntoa(void *a, char *s, size_t n) { (void)a; snprintf(s,n,"127.0.0.1"); }
 static void esp_timer_stop(void *t) { (void)t; }
 static void xEventGroupSetBits(void *g, int b) { (void)g; (void)b; }
-static void fnos_data_network_changed(void) {}
+static void xEventGroupClearBits(void *g, int b) { (void)g; (void)b; }
 static void sntp_start_once(void) {}
 static void scan_begin(void) {}
 static void scan_collect(void) {}
@@ -188,8 +188,10 @@ int main(void) {
        callback itself must not issue the ESP-Hosted RPC. */
     s_online=true; s_configured=true; s_connect_wanted=false;
     disconnect_calls=0;
+    unsigned gen_before = atomic_load(&s_link_gen);
     on_net_event(NULL, IP_EVENT, IP_EVENT_STA_LOST_IP, NULL);
     assert(!s_online); assert(atomic_load(&s_reassociate)); assert(disconnect_calls==0);
+    assert(atomic_load(&s_link_gen) != gen_before);   /* 数据层靠代次发现链路已换 */
     fnos_net_service();
     assert(disconnect_calls==1); assert(!atomic_load(&s_reassociate));
     /* A partial registration failure must not re-register the handlers that
@@ -210,7 +212,8 @@ int main(void) {
 '''
 names = ['wifi_authmode_for_password', 'wifi_schedule_retry', 'fnos_utf8_copy',
          'fnos_net_set_credentials', 'submit_failure', 'apply_pending_credentials',
-         'on_net_event', 'register_handler_once', 'handlers_ensure_registered', 'fnos_net_service']
+         'mark_offline', 'on_net_event', 'register_handler_once', 'handlers_ensure_registered',
+         'fnos_net_service']
 with tempfile.TemporaryDirectory(prefix='fnos-wifi-submit-') as tmp:
     c = Path(tmp) / 'submission.c'
     c.write_text(preamble + '\n'.join(function(n) for n in names) + checks)

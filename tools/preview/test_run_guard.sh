@@ -8,6 +8,8 @@
 #       硬件矩阵/OOM 阶段——那些阶段只看退出码，于是"跑了子集"照样打印 PASS。
 #       这里把全部分支都设成脏值跑一遍，并在真二进制外面套一层记录器，逐个阶段核对
 #       真正传进去的 PREVIEW_* 只有该阶段自己设的那几个。
+#       现在 run.sh 用 `env -i` 起每个阶段（不再手抄变量清单），清场是结构性的；
+#       静态负控因此改成两条：清单变量已不存在、preview.c 的环境读取全在 scenario_load 里。
 #
 # 记录器的做法：run.sh 里 `cmake --build` 会重新链接 build/preview（pair_msgs.h 每次重生成，
 # 二进制一定比它旧），所以不能把记录器放在 build/preview 上——会被链接覆盖。改成用
@@ -87,7 +89,16 @@ for v in $ALL_VARS; do
 done
 check "静态负控：53e1bf8 的脚本完全没有隔离（全部 $(echo $ALL_VARS | wc -w | tr -d ' ') 个变量都能从调用方漏进来）" \
   "$([ -n "$(echo $LEAKED)" ] && echo 0 || echo 1)" "可漏：$(echo $LEAKED | tr -s ' ')"
-check "静态负控：现在脚本声明覆盖 preview.c 的全部变量" "$(grep -q 'PREVIEW_BRANCH_VARS' "$PREVIEW_DIR/run.sh" && echo 0 || echo 1)" "共 $(echo $ALL_VARS | wc -w | tr -d ' ') 个"
+# 现在不再有手抄的清单：每阶段从空环境起步，清单本身消失了才不会再漂移。
+check "静态负控：脚本里不再有手抄的变量清单（PREVIEW_BRANCH_VARS）" \
+  "$(grep -q 'PREVIEW_BRANCH_VARS' "$PREVIEW_DIR/run.sh" && echo 1 || echo 0)"
+check "静态负控：每个阶段都用 env -i 起进程" \
+  "$(grep -q 'env -i' "$PREVIEW_DIR/run.sh" && echo 0 || echo 1)"
+GETENV_ALL=$(grep -c 'getenv(' "$PREVIEW_DIR/preview.c")
+GETENV_LOADER=$(awk 'BEGIN{c=0} /^static void scenario_load\(void\)/{f=1;next} f&&/^}/{print c;exit} f&&/getenv\(/{c++}' "$PREVIEW_DIR/preview.c")
+check "静态负控：preview.c 的 getenv 全部收在 scenario_load 内" \
+  "$([ "$GETENV_ALL" -gt 0 ] && [ "$GETENV_ALL" = "$GETENV_LOADER" ] && echo 0 || echo 1)" \
+  "共 $GETENV_ALL 处，loader 内 $GETENV_LOADER 处"
 
 if [ "$QUICK" = 1 ]; then
   say "GUARD_QUICK=1：跳过整跑 preview 的脏环境用例"
@@ -108,20 +119,21 @@ else
   check "探针副本只改了 preview 可执行文件路径" \
     "$([ "$CALLS" = 12 ] && [ "$LINES" = 12 ] && [ "$CHANGED" = 24 ] && echo 0 || echo 1)" \
     "调用点 $CALLS 处（$LINES 行）、diff $CHANGED 行（期望 12 处 / 24 行）"
-  cat > "$GUARDBIN" <<'EOF'
+  # 阶段现在由 env -i 起，GUARD_ENV_LOG 传不进记录器——把日志路径直接写进记录器。
+  ENVLOG="$WORK/env.log"
+  cat > "$GUARDBIN" <<EOF
 #!/bin/bash
 # 记录本阶段真正拿到的 PREVIEW_* 环境，再转交真二进制。
 {
-  printf 'ARGV %s\n' "$*"
+  printf 'ARGV %s\n' "\$*"
   env | grep '^PREVIEW_' | sort | sed 's/^/ENV /'
   echo "--"
-} >> "${GUARD_ENV_LOG:-/dev/null}"
-exec "$(dirname "$0")/preview" "$@"
+} >> "$ENVLOG"
+exec "\$(dirname "\$0")/preview" "\$@"
 EOF
   chmod +x "$GUARDBIN" || exit 2
 
   # 脏环境：全部分支变量都设成"漏进去就会改路径"的值
-  ENVLOG="$WORK/env.log"
   : > "$ENVLOG"
   HOSTILE=(
     PREVIEW_CHART_MAP=1 PREVIEW_MOTION=1 PREVIEW_NUMBERS=1 PREVIEW_CARDMAP=1 PREVIEW_DATA_MOTION=1
@@ -134,7 +146,7 @@ EOF
     PREVIEW_PAGE_CARDS=1 PREVIEW_PARTIAL=1 PREVIEW_PROBE=1 PREVIEW_SIZE=1
     PREVIEW_TRACE_CARDS=1 PREVIEW_WHO=1 PREVIEW_WHOALL=1
   )
-  (cd "$PREVIEW_DIR" && env "${HOSTILE[@]}" GUARD_ENV_LOG="$ENVLOG" \
+  (cd "$PREVIEW_DIR" && env "${HOSTILE[@]}" \
     bash "$PROBE" "${OUTDIR#"$PREVIEW_DIR"/}") > "$WORK/dirty.log" 2>&1
   drc=$?
   check "脏环境下仍然成功跑完验收" "$([ "$drc" = 0 ] && echo 0 || echo 1)" "rc=$drc $(grep -m1 '渲染帧数' "$WORK/dirty.log" || true)"

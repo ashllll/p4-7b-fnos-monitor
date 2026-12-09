@@ -1,7 +1,6 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdio.h>         /* FILE*：fnos_ui_dump_card_map_fp() 的每帧滚动条事实 */
 #include "fnos_data.h"     /* fnos_status_t：fnos_ui_link_reason() 要按值看它的 last_err */
 
 // UI 生命周期：
@@ -29,15 +28,6 @@ unsigned fnos_ui_refresh_period_ms(void);
 // 只在 LVGL 任务且持有显示锁时调用；其他任务使用 fnos_ui_request_page()。
 void fnos_ui_set_page(int idx);   // 0..FNOS_UI_PAGE_COUNT-1，越界循环
 
-/* 主机侧自描述：把卡片几何吐成 [card] x= y= w= h= 若干行，
-   tools/preview/scroll_gap.js 用它当几何唯一来源（别再手抄卡片表）。
-   只给主机预览工具用，固件里没人调。 */
-void fnos_ui_dump_card_map(void);
-/* 同上，但写到指定流：预览器在每个快照时把"这一帧"的卡片几何 + 滚动条事实
-   （[bar] 行：LVGL 自己算的条子区域与真实滚动余量）追加进一份逐帧表。
-   滚动条审计必须按帧取依据 —— 只在建树那一刻取一次，dense/expanded 这些
-   真的会溢出的帧就会拿启动态的依据去判（审计 H14）。 */
-void fnos_ui_dump_card_map_fp(FILE *fp);
 /* Complete the current transition for deterministic previews / diagnostics. */
 void fnos_ui_motion_settle(void);
 int  fnos_ui_page(void);
@@ -52,23 +42,15 @@ void fnos_ui_request_page(int idx);
 void fnos_ui_request_temp_expand(int idx);
 /* 串口 'shot' 用：让 LVGL 线程把当前页渲染成 512x300 RGB565 快照（2x2 盒式降采样）。
    实机验收要有像素证据，而板上没有快门、macOS 也未必给相机权限——这是本机唯一的
-   像素通道：fnos_ui_shot_done() 为真后 fnos_ui_shot_pixels() 拿 RGB565 小端、行优先数据。
-   失败（截不到）时 done 为真而 pixels 返回 NULL。 */
+   像素通道。take 自己投递请求、自己等（最多 timeout_ms），成功时 *px 指向常驻快照
+   缓冲（RGB565 小端、行优先），下一次请求前一直有效；超时或截不到返回 false、*px
+   为 NULL。它能在任意任务里调，但不能在 LVGL 任务里调（快照要等那一帧画完）。 */
 typedef enum { FNOS_SHOT_PAGE=1, FNOS_SHOT_CPU, FNOS_SHOT_RX, FNOS_SHOT_TX, FNOS_SHOT_TREND } fnos_shot_t;
-void fnos_ui_request_shot(fnos_shot_t kind);
+bool fnos_ui_shot_take(fnos_shot_t kind, const uint8_t **px, int *w, int *h, uint32_t timeout_ms);
 void fnos_ui_print_number_shot_times(void);
 /* 串口 'shot pair|detail' 用：0 = 配对卡，1 = 当前页第一行的实体详情。
    这两层覆盖物只能点开，板子上没有触摸自动化——不摊开就永远拍不到它们。 */
 void fnos_ui_request_overlay(int kind);
-bool fnos_ui_shot_done(void);
-const uint8_t *fnos_ui_shot_pixels(int *w, int *h);
-
-/* 测量台架（fnos_perf.c 的合成手势）专用：**只读**几何探针，屏幕坐标。
-   加它们是因为"按下→首帧"必须打在真实控件上，而坐标只有 UI 自己知道；
-   要点的导航按钮、要滑的显示区都随分辨率/布局变，脚本里写死坐标等于在测别的东西。
-   对象还没建或索引越界时返回 false。生产代码不调。 */
-bool fnos_ui_nav_center(int idx, int32_t *x, int32_t *y);
-bool fnos_ui_swipe_point(int dir, int32_t *x, int32_t *y);
 
 /* 把采集端写在 last_err 里的失败标签翻成用户能照着处理的一句话；不认识的标签返回 NULL。
    它是 refresh() 里那行"为什么连不上"的唯一来源，**公开出来是为了能被断言**：

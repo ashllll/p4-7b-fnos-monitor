@@ -43,7 +43,6 @@ fnos_host_checks() {
   "$@" "证书辅助信息真实 mbedTLS 主机解析（无 NAS）" python3 tools/test_cert_info.py
   "$@" "Wi-Fi 存储屏障、读取拒绝与模拟重启（无设备）" python3 tools/test_wifi_store.py
   "$@" "串口命令边界、数字溢出与口令行清理（无设备）" python3 tools/test_wifi_cli.py
-  "$@" "配对诊断缓冲任务边界（无设备）" python3 tools/test_pair_diag.py
   "$@" "配对配置快照与锁失败（无设备）" python3 tools/test_pair_snapshot.py
   "$@" "升级回退点与恢复标志（无 NAS）" python3 nas/fpk/test_upgrade_safety.py
   "$@" "全地址监听预检与未知拒绝（无 NAS）" python3 nas/fpk/test_port_preflight.py

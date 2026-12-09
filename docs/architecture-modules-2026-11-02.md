@@ -56,15 +56,20 @@ fnos_ui.c
 └── assets/michka_host_status/michka_host_status.h 图标资源
 ```
 
-网络层与数据层存在以下双向接口依赖：
+网络层与数据层是单向依赖（2026-12-08 起；此前网络层回调数据层，是双向）：
 
 ```
-fnos_net.c ──include──► fnos_data.h   （连接状态一变就调 fnos_data_network_changed()）
 fnos_data.c ──include──► fnos_net.h   （轮询前问 fnos_net_online()，并驱动 service/poll_rssi）
+fnos_net.c  ──不包含──► fnos_data.h
 ```
 
 数据层读取 `fnos_net_online()`，并在轮询任务中调用 `fnos_net_service()` 与 `fnos_net_poll_rssi()`；
-网络层通过 `fnos_data_network_changed()` 通知数据层重建会话，两者不共享可写状态结构。
+链路变化由 `fnos_net_link_generation()` 表达（断线/拿到 IP 各 +1），数据层在轮询循环里比对代次
+自行丢弃长连接与历史。两者不共享可写状态结构，也不互相回调。
+
+读数发布（采样去重、5 秒窗口均值）由 `fnos_readout.h` 单点提供：`fnos_data.c` 的轮询发布与
+`tools/preview/preview.c` 的模拟发布共用同一实现，两条宿主路径不再各写一份。呈现层的过渡与限速
+依赖 LVGL 帧计时，仍归 `fnos_ui.c`。
 `fnos_data.c` 里 `fnos_net_service()` 的调用点（`components/fnos_monitor/fnos_data.c:564`）还带着注释
 "同步 RPC 只能在普通任务里发"，这是第 8 节红线的落地位置。
 

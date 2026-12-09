@@ -347,7 +347,7 @@ esac
             root=Path(tmp); preview=root/'tools/preview';preview.mkdir(parents=True);(preview/'build').mkdir()
             for name in ('test_run_guard.sh','run.sh'):
                 shutil.copyfile(ROOT/'tools/preview'/name,preview/name)
-            (preview/'preview.c').write_text('getenv("PREVIEW_MOTION");\n')
+            (preview/'preview.c').write_text('static void scenario_load(void)\n{\n    getenv("PREVIEW_MOTION");\n}\n')
             sentinels=['guard-link','guard-dirty/keep','.run-guard-probe.sh','build/guard-preview']
             for name in sentinels:
                 target=preview/name;target.parent.mkdir(parents=True,exist_ok=True);target.write_text('preserve')

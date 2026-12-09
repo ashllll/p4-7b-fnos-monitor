@@ -43,10 +43,22 @@ typedef enum {
     FNOS_PAIR_FAILED,               // 上一次尝试失败（msg 里是原因），可以重试
 } fnos_pair_state_t;
 
+// 呈现步骤：调用方只按它选文案与动作，不再各自把 6 个内部状态翻译一遍。
+// FETCHING 与 PAIRING 在这里并成 BUSY —— "哪些内部状态算在忙"由本模块说了算。
+typedef enum {
+    FNOS_PAIR_STEP_ENTER_CODE = 0,  // 还没配对：等用户输 6 位配对码
+    FNOS_PAIR_STEP_BUSY,            // 取证书 / 换令牌进行中
+    FNOS_PAIR_STEP_CONFIRM,         // 证书已取到，等用户核对指纹
+    FNOS_PAIR_STEP_DONE,            // 已配对，数据层按保存的参数连
+    FNOS_PAIR_STEP_FAILED,          // 上一次尝试失败，可重试
+} fnos_pair_step_t;
+
 // UI 侧只读快照（每帧读一次，内部加锁复制）
 typedef struct {
     fnos_pair_state_t state;
+    fnos_pair_step_t  step;         // state 的呈现投影（见 set_view_locked）
     char msg[112];                  // 给用户看的一行：进度或失败原因
+    char advice[96];                // 失败时该怎么办（本模块按失败原因给；空 = 无建议）
     char fingerprint[FNOS_PAIR_FP_MAX];
     char subject[80];               // 证书里写的 CN，帮用户认人
     char not_after[16];             // 证书到期日 YYYY-MM-DD
@@ -73,10 +85,6 @@ void     fnos_pair_active(fnos_pair_cfg_t *out);
 uint32_t fnos_pair_active_gen(fnos_pair_cfg_t *out);
 // 读一次状态快照给 UI 用。
 void     fnos_pair_view(fnos_pair_view_t *out);
-
-// 兼容旧诊断符号：仅配对 worker 内可借用，至下一次 HTTP 请求前有效，不得保存或跨任务传递。
-// 其他任务及 worker 未发布时返回静态空串；UI/串口应使用 fnos_pair_view 的加锁消息副本。
-const char *fnos_pair_last_http_diag(void);
 
 // 开始一次配对：先明文取证书 → 算出指纹 → 进入 FNOS_PAIR_CONFIRM 等用户表决。
 // code 是用户在 NAS 管理页生成的 6 位配对码。整条流程在内部任务里跑。

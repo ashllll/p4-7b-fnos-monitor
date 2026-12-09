@@ -50,7 +50,6 @@
 #endif
 
 static const char *TAG = "fnos_data";
-static fnos_sample_clock_t s_sample_clock;
 
 #ifndef CONFIG_FNOS_POLL_INTERVAL_MS
 #define CONFIG_FNOS_POLL_INTERVAL_MS 200
@@ -78,15 +77,10 @@ bool fnos_data_set_poll_interval_ms(unsigned ms)
 
 // 大块数据都放 PSRAM（内部 RAM 留给 Wi-Fi/显示/DMA）
 static EXT_RAM_BSS_ATTR fnos_status_t s_status;
-static EXT_RAM_BSS_ATTR float s_h_cpu[FNOS_HIST_MAX];
+static EXT_RAM_BSS_ATTR fnos_readout_t s_readout;
 static EXT_RAM_BSS_ATTR float s_h_mem[FNOS_HIST_MAX];
-static EXT_RAM_BSS_ATTR float s_h_rx[FNOS_HIST_MAX];
-static EXT_RAM_BSS_ATTR float s_h_tx[FNOS_HIST_MAX];
 static EXT_RAM_BSS_ATTR float s_h_temp[FNOS_HIST_MAX];
-
 static EXT_RAM_BSS_ATTR int64_t s_h_ts[FNOS_HIST_MAX];
-static EXT_RAM_BSS_ATTR uint32_t s_h_interval[FNOS_HIST_MAX];
-static int s_hist_count;
 static int64_t s_hist_reset_seq = -1;
 static bool s_hist_backfilled;
 typedef struct { fnos_sample_t sample; int64_t ts; } history_record_t;
@@ -95,7 +89,8 @@ static int64_t s_seq;                       // 单调递增的不透明游标；
 static volatile bool s_valid;               // 是否拿到过有效帧（与 s_status 同锁维护）
 static SemaphoreHandle_t s_lock;
 static TaskHandle_t s_task;
-static volatile bool s_session_reset;
+/* 上一次见到的网络代次：变了就说明断过线或换了地址，长连接与历史都得重来。 */
+static uint32_t s_link_seen;
 
 /* 最近 64 次请求耗时（含失败），给长测的 P95 用。只在这里写、只在诊断接口里读，
    不进 PSRAM 大对象，也不参与调度决策。 */
@@ -177,8 +172,8 @@ static void *history_alloc(size_t n)
 static void history_reset(void)
 {
     if (!s_lock || xSemaphoreTake(s_lock,portMAX_DELAY)!=pdTRUE) return;
-    s_hist_count=0;
-    s_sample_clock = (fnos_sample_clock_t){0};
+    s_readout = (fnos_readout_t){0};
+    s_readout.window.head = (int)(s_seq % FNOS_HIST_MAX);
     s_hist_reset_seq=s_seq;
     s_hist_backfilled=false;
     s_status.hist_ts_ok=false;
@@ -194,7 +189,7 @@ static bool parse_history(const char *js)
         cJSON_Delete(root); return false;
     }
     if (s_hist_backfilled) { xSemaphoreGive(s_lock); cJSON_Delete(root); return true; }
-    int live=s_hist_count, n=0;
+    int live=s_readout.window.count, n=0;
     int64_t cutoff=live ? s_h_ts[(s_seq-live)%FNOS_HIST_MAX] : 0;
     /* No trustworthy ordering, or no room: keep real-time data and stop retrying. */
     if (live && (!cutoff || live==FNOS_HIST_MAX)) {
@@ -218,7 +213,7 @@ static bool parse_history(const char *js)
     }
     for (int i=0;i<live;i++) {
         int idx=(int)((s_seq-live+i)%FNOS_HIST_MAX);
-        saved[i]=(history_record_t){{s_h_cpu[idx],s_h_mem[idx],s_h_rx[idx],s_h_tx[idx],s_h_temp[idx],s_h_interval[idx]},s_h_ts[idx]};
+        saved[i]=(history_record_t){{s_readout.window.cpu[idx],s_h_mem[idx],s_readout.window.rx[idx],s_readout.window.tx[idx],s_h_temp[idx],s_readout.window.interval[idx]},s_h_ts[idx]};
     }
     int64_t seq=s_seq;
     if (live) {
@@ -232,23 +227,25 @@ static bool parse_history(const char *js)
         if (!history_row_values(row,&sample,&ts) || (live && (!ts || ts>=cutoff))) continue;
         if (accepted++<skip) continue;
         int idx=(int)(seq++%FNOS_HIST_MAX);
-        s_h_cpu[idx]=sample.cpu; s_h_mem[idx]=sample.mem;
-        s_h_rx[idx]=sample.rx_kbs; s_h_tx[idx]=sample.tx_kbs; s_h_temp[idx]=sample.temp_max; s_h_ts[idx]=ts;
-        s_h_interval[idx]=sample.interval_ms;
+        s_readout.window.cpu[idx]=sample.cpu; s_h_mem[idx]=sample.mem;
+        s_readout.window.rx[idx]=sample.rx_kbs; s_readout.window.tx[idx]=sample.tx_kbs; s_h_temp[idx]=sample.temp_max; s_h_ts[idx]=ts;
+        s_readout.window.interval[idx]=sample.interval_ms;
         if (!ts || (count && ts<=ts_last)) times_ok=false;
         if (!count) ts_first=ts;
         ts_last=ts; count++;
     }
     for (int i=0;i<live;i++) {
         int idx=(int)(seq++%FNOS_HIST_MAX); sample=saved[i].sample; ts=saved[i].ts;
-        s_h_cpu[idx]=sample.cpu; s_h_mem[idx]=sample.mem;
-        s_h_rx[idx]=sample.rx_kbs; s_h_tx[idx]=sample.tx_kbs; s_h_temp[idx]=sample.temp_max; s_h_ts[idx]=ts;
-        s_h_interval[idx]=sample.interval_ms;
+        s_readout.window.cpu[idx]=sample.cpu; s_h_mem[idx]=sample.mem;
+        s_readout.window.rx[idx]=sample.rx_kbs; s_readout.window.tx[idx]=sample.tx_kbs; s_h_temp[idx]=sample.temp_max; s_h_ts[idx]=ts;
+        s_readout.window.interval[idx]=sample.interval_ms;
         if (!ts || (count && ts<=ts_last)) times_ok=false;
         if (!count) ts_first=ts;
         ts_last=ts; count++;
     }
-    s_seq=seq; s_hist_count=count<FNOS_HIST_MAX ? count : FNOS_HIST_MAX;
+    s_seq=seq;
+    s_readout.window.head=(int)(seq % FNOS_HIST_MAX);
+    s_readout.window.count=count<FNOS_HIST_MAX ? count : FNOS_HIST_MAX;
     s_hist_backfilled=true;
     int64_t span=ts_last-ts_first, gap=count>1 ? span*10/(count-1) : 0;
     s_status.hist_ts_ok=times_ok && count>1 && span>0 && span<=INT_MAX && gap<=INT_MAX;
@@ -485,7 +482,7 @@ static void commit_status(const fnos_status_t *st, int http_ms, int status_code)
         return;
     }
     fnos_status_t *dst = &s_status;
-    bool restart = !dst->online || !s_hist_count;
+    bool restart = !dst->online || !s_readout.window.count;
     fnos_readings_t previous_readout = dst->readout;
     uint32_t ok = dst->ok_count, fail = dst->fail_count;
     bool hist_ts_ok = dst->hist_ts_ok;
@@ -508,33 +505,25 @@ static void commit_status(const fnos_status_t *st, int http_ms, int status_code)
     dst->fail_ms = 0;
     http_ring_push(http_ms);
 
-    uint32_t interval;
-    if (!fnos_sample_accept(&s_sample_clock, dst, restart, &interval)) {
+    bool net_live = history_module_live(dst, "net");
+    bool temp_live = history_module_live(dst, "temps");
+    float hottest = NAN;
+    for (int i=0; temp_live && i<dst->ntemps; i++)
+        if (isfinite(dst->temps[i].c) && (!isfinite(hottest) || dst->temps[i].c>hottest)) hottest=dst->temps[i].c;
+    int idx = fnos_readout_accept(&s_readout, dst, restart,
+                                  history_module_live(dst, "cpu") ? dst->cpu.pct : NAN,
+                                  net_live ? dst->net.rx_kbs : NAN,
+                                  net_live ? dst->net.tx_kbs : NAN);
+    if (idx < 0) {
         dst->readout = previous_readout;
         xSemaphoreGive(s_lock);
         return;
     }
-    int idx = (int)(s_seq % FNOS_HIST_MAX);
-    s_h_interval[idx] = interval;
-    s_h_cpu[idx] = history_module_live(dst, "cpu") ? dst->cpu.pct : NAN;
     s_h_mem[idx] = history_module_live(dst, "mem") ? dst->mem.pct : NAN;
-    bool net_live=history_module_live(dst, "net");
-    s_h_rx[idx]  = net_live ? dst->net.rx_kbs : NAN;
-    s_h_tx[idx]  = net_live ? dst->net.tx_kbs : NAN;
-    bool temp_live=history_module_live(dst, "temps");
-    float hottest=NAN;
-    for (int i=0;temp_live && i<dst->ntemps;i++)
-        if (isfinite(dst->temps[i].c) && (!isfinite(hottest) || dst->temps[i].c>hottest)) hottest=dst->temps[i].c;
-    s_h_temp[idx]=hottest;
+    s_h_temp[idx] = hottest;
     s_h_ts[idx] = dst->source_ts > 1000000000LL && dst->source_ts < 4000000000LL ? dst->source_ts : 0;
     s_seq++;
-    if (s_hist_count < FNOS_HIST_MAX) s_hist_count++;
-    dst->readout = (fnos_readings_t){
-        .cpu = fnos_readout_average(s_h_cpu, s_h_interval, idx, s_hist_count),
-        .rx = fnos_readout_average(s_h_rx, s_h_interval, idx, s_hist_count),
-        .tx = fnos_readout_average(s_h_tx, s_h_interval, idx, s_hist_count),
-        .interval_ms = interval,
-    };
+    dst->readout = fnos_readout_readings(&s_readout.window);
     xSemaphoreGive(s_lock);
 }
 
@@ -576,8 +565,9 @@ static void poll_task(void *arg)
     int log_div = 0;
 
     while (true) {
-        if (s_session_reset) {
-            s_session_reset = false;
+        uint32_t link_gen = fnos_net_link_generation();
+        if (link_gen != s_link_seen) {
+            s_link_seen = link_gen;
             http_drop_client();
             if (s_lock && xSemaphoreTake(s_lock, portMAX_DELAY) == pdTRUE) {
                 s_status.online = false;   // 保留上一帧数值，只把在线标志打掉
@@ -692,11 +682,6 @@ void fnos_data_start(void)
     ESP_LOGI(TAG, "polling %s every %u ms", s_url_status, fnos_data_poll_interval_ms());
 }
 
-void fnos_data_network_changed(void)
-{
-    s_session_reset = true;
-}
-
 bool fnos_data_get(fnos_status_t *out)
 {
     if (!out) {
@@ -734,7 +719,7 @@ int fnos_data_hist_read_ex(int64_t since_seq, fnos_sample_t *out, int max, int64
     }
     int64_t seq = s_seq;
     bool changed=(s_hist_reset_seq>=0 && since_seq<=s_hist_reset_seq);
-    int64_t first=seq-s_hist_count;
+    int64_t first=seq-s_readout.window.count;
     if (changed || since_seq<first || since_seq>seq) {
         since_seq=first;
         changed=true;
@@ -742,12 +727,12 @@ int fnos_data_hist_read_ex(int64_t since_seq, fnos_sample_t *out, int max, int64
     if (reset) *reset=changed;
     while (since_seq < seq && n < max) {
         int idx = (int)(since_seq % FNOS_HIST_MAX);
-        out[n].cpu = s_h_cpu[idx];
+        out[n].cpu = s_readout.window.cpu[idx];
         out[n].mem = s_h_mem[idx];
-        out[n].rx_kbs = s_h_rx[idx];
-        out[n].tx_kbs = s_h_tx[idx];
+        out[n].rx_kbs = s_readout.window.rx[idx];
+        out[n].tx_kbs = s_readout.window.tx[idx];
         out[n].temp_max = s_h_temp[idx];
-        out[n].interval_ms = s_h_interval[idx];
+        out[n].interval_ms = s_readout.window.interval[idx];
         n++;
         since_seq++;
     }
