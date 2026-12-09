@@ -43,10 +43,80 @@ typedef enum {
     FNOS_PAIR_FAILED,               // 上一次尝试失败（msg 里是原因），可以重试
 } fnos_pair_state_t;
 
+// 呈现步骤：调用方只按它选文案与动作，不再各自把 6 个内部状态翻译一遍。
+// FETCHING 与 PAIRING 在这里并成 BUSY —— "哪些内部状态算在忙"由本模块说了算。
+typedef enum {
+    FNOS_PAIR_STEP_ENTER_CODE = 0,  // 还没配对：等用户输 6 位配对码
+    FNOS_PAIR_STEP_BUSY,            // 取证书 / 换令牌进行中
+    FNOS_PAIR_STEP_CONFIRM,         // 证书已取到，等用户核对指纹
+    FNOS_PAIR_STEP_DONE,            // 已配对，数据层按保存的参数连
+    FNOS_PAIR_STEP_FAILED,          // 上一次尝试失败，可重试
+} fnos_pair_step_t;
+
+// 失败原因与用户文案分开：advice 由原因决定，不再从 msg 里 strstr 认字。
+typedef enum {
+    FNOS_PAIR_FAULT_NONE = 0,
+    FNOS_PAIR_FAULT_STORAGE,        // NVS 写入/擦除失败
+    FNOS_PAIR_FAULT_RESOURCE,       // 内存或证书长度不够
+    FNOS_PAIR_FAULT_TOKEN,          // NAS 发的令牌超出本机上限
+} fnos_pair_fault_t;
+
+// 当前步骤接受的输入。UI 只按它开关控件，不再自己按 stage 推导。
+enum {
+    FNOS_PAIR_ACCEPT_CODE    = 1u << 0,
+    FNOS_PAIR_ACCEPT_CONFIRM = 1u << 1,
+    FNOS_PAIR_ACCEPT_CANCEL  = 1u << 2,
+    FNOS_PAIR_ACCEPT_FORGET  = 1u << 3,
+};
+
+static inline fnos_pair_step_t fnos_pair_step_of(fnos_pair_state_t state)
+{
+    switch (state) {
+    case FNOS_PAIR_FETCHING:
+    case FNOS_PAIR_PAIRING:     return FNOS_PAIR_STEP_BUSY;
+    case FNOS_PAIR_CONFIRM:     return FNOS_PAIR_STEP_CONFIRM;
+    case FNOS_PAIR_PROVISIONED: return FNOS_PAIR_STEP_DONE;
+    case FNOS_PAIR_FAILED:      return FNOS_PAIR_STEP_FAILED;
+    default:                    return FNOS_PAIR_STEP_ENTER_CODE;
+    }
+}
+
+static inline uint8_t fnos_pair_step_accepts(fnos_pair_step_t step, bool provisioned)
+{
+    switch (step) {
+    case FNOS_PAIR_STEP_ENTER_CODE: return FNOS_PAIR_ACCEPT_CODE | FNOS_PAIR_ACCEPT_CANCEL |
+                                           (provisioned ? FNOS_PAIR_ACCEPT_FORGET : 0);
+    case FNOS_PAIR_STEP_CONFIRM:    return FNOS_PAIR_ACCEPT_CONFIRM | FNOS_PAIR_ACCEPT_CANCEL;
+    case FNOS_PAIR_STEP_DONE:       return FNOS_PAIR_ACCEPT_CANCEL | FNOS_PAIR_ACCEPT_FORGET;
+    case FNOS_PAIR_STEP_FAILED:     return FNOS_PAIR_ACCEPT_CODE | FNOS_PAIR_ACCEPT_CANCEL |
+                                           (provisioned ? FNOS_PAIR_ACCEPT_FORGET : 0);
+    case FNOS_PAIR_STEP_BUSY:       return FNOS_PAIR_ACCEPT_CANCEL;
+    default:                        return FNOS_PAIR_ACCEPT_CANCEL;
+    }
+}
+
+static inline const char *fnos_pair_advice_for(fnos_pair_fault_t fault)
+{
+    switch (fault) {
+    case FNOS_PAIR_FAULT_STORAGE:
+        return "本地保存失败：重启设备并检查存储，再重新配对";
+    case FNOS_PAIR_FAULT_RESOURCE:
+        return "本地资源不足：重启设备；证书过长请在 NAS 更换后重试";
+    case FNOS_PAIR_FAULT_TOKEN:
+        return "令牌过长：请在 NAS 重新生成配对码后重试";
+    default:
+        return "";
+    }
+}
+
 // UI 侧只读快照（每帧读一次，内部加锁复制）
 typedef struct {
     fnos_pair_state_t state;
+    fnos_pair_step_t  step;         // state 的呈现投影（见 fnos_pair_step_of）
+    uint8_t accepts;                // 本步骤接受的输入（见 fnos_pair_step_accepts）
+    fnos_pair_fault_t fault;        // 失败原因；advice 由它决定，不从 msg 反推
     char msg[112];                  // 给用户看的一行：进度或失败原因
+    char advice[96];                // 失败时该怎么办（本模块按失败原因给；空 = 无建议）
     char fingerprint[FNOS_PAIR_FP_MAX];
     char subject[80];               // 证书里写的 CN，帮用户认人
     char not_after[16];             // 证书到期日 YYYY-MM-DD
@@ -73,10 +143,6 @@ void     fnos_pair_active(fnos_pair_cfg_t *out);
 uint32_t fnos_pair_active_gen(fnos_pair_cfg_t *out);
 // 读一次状态快照给 UI 用。
 void     fnos_pair_view(fnos_pair_view_t *out);
-
-// 兼容旧诊断符号：仅配对 worker 内可借用，至下一次 HTTP 请求前有效，不得保存或跨任务传递。
-// 其他任务及 worker 未发布时返回静态空串；UI/串口应使用 fnos_pair_view 的加锁消息副本。
-const char *fnos_pair_last_http_diag(void);
 
 // 开始一次配对：先明文取证书 → 算出指纹 → 进入 FNOS_PAIR_CONFIRM 等用户表决。
 // code 是用户在 NAS 管理页生成的 6 位配对码。整条流程在内部任务里跑。

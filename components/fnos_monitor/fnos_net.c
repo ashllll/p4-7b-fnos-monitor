@@ -6,7 +6,6 @@
 #else
 #include "fnos_config.example.h"
 #endif
-#include "fnos_data.h"
 #include "fnos_wifi_store.h"
 
 #include <stdatomic.h>
@@ -39,6 +38,8 @@ static int64_t s_rssi_ms;             // 仅网络 service 所属任务读写
 static atomic_bool s_connect_wanted;  // 重连请求标志（定时器只置位，不直接调 esp_wifi_connect）
 static atomic_bool s_reassociate;      // LOST_IP 请求强制重新关联，由 service 任务消费
 static atomic_bool s_online;
+/* 链路代次：断线/拿到 IP 各自 +1。数据层轮询到这里就重建会话，谁也不用回调谁。 */
+static atomic_uint s_link_gen;
 static _Atomic uint8_t s_wifi_retry_count;
 static int64_t s_retry_due_us;          // s_cfg_mux；0表示没有待办重连
 static bool s_started;                  // fnos_net_start() 幂等标志
@@ -139,14 +140,14 @@ static void wifi_schedule_retry(void) {
     portEXIT_CRITICAL(&s_cfg_mux);
 }
 
-// 链路失效：清地址与在线标志，并让数据层复位会话（丢旧 HTTP 句柄与历史）。
+// 链路失效：清地址与在线标志，并把代次推一格（数据层据此复位会话）。
 static void mark_offline(void) {
     s_online = false;
     portENTER_CRITICAL(&s_ip_mux);
     s_ip[0] = 0;
     portEXIT_CRITICAL(&s_ip_mux);
     if (s_eg) xEventGroupClearBits(s_eg, BIT_IP);
-    fnos_data_network_changed();
+    atomic_fetch_add(&s_link_gen, 1);
 }
 
 static void sntp_start_once(void) {
@@ -252,7 +253,7 @@ static void on_net_event(void *arg, esp_event_base_t base, int32_t id, void *dat
         s_wifi_retry_count = 0;
         if (s_eg) xEventGroupSetBits(s_eg, BIT_IP);
         ESP_LOGI(TAG, "got ip %s", s_ip);
-        fnos_data_network_changed();
+        atomic_fetch_add(&s_link_gen, 1);      // 新地址/新链路：让数据层换一条会话
         sntp_start_once();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
         mark_offline();
@@ -541,6 +542,11 @@ static void apply_pending_credentials(void)
         submit_failure(generation, "连接失败（信号太弱？）");
         wifi_schedule_retry();
     }
+}
+
+uint32_t fnos_net_link_generation(void)
+{
+    return atomic_load(&s_link_gen);
 }
 
 bool fnos_net_online(void) {

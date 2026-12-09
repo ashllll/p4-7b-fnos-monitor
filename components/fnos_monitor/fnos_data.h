@@ -134,8 +134,6 @@ void fnos_data_start(void);
 /* Volatile cadence override for acceptance; reboot restores Kconfig. */
 unsigned fnos_data_poll_interval_ms(void);
 bool fnos_data_set_poll_interval_ms(unsigned ms);
-// 网络状态变化（断线/重连）：丢弃 HTTP 长连接与会话，避免继续用失效 socket。
-void fnos_data_network_changed(void);
 // 复制当前快照；out须{0}初始化或为调用者独占的有效快照，禁止并发共用out。
 // 非阻塞读取：锁忙时保留out，返回其ever_ok；false不表示其他消费者也未取得过数据。
 bool fnos_data_get(fnos_status_t *out);

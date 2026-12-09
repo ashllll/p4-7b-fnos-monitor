@@ -91,7 +91,7 @@ static char s_url_status[128], s_url_hist[128], s_token[80], s_cert_pem[FNOS_PAI
 static void http_drop_client(void) { drops++; }
 '''
 functions = '\n'.join(function(PAIR, name) for name in (
-    'fnos_pair_init','fnos_pair_provisioned','fnos_pair_generation','fnos_pair_active_gen','fnos_pair_active','fnos_pair_view'))
+    'view_project_locked','fnos_pair_init','fnos_pair_provisioned','fnos_pair_generation','fnos_pair_active_gen','fnos_pair_active','fnos_pair_view'))
 functions += '\n'+function(DATA, 'apply_endpoint')
 # Execute the exact production early-rejection block, without mocking an HTTP stack.
 http = function(DATA, 'http_get')

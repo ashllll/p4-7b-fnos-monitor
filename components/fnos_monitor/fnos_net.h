@@ -56,6 +56,9 @@ void        fnos_net_set_credentials(const char *ssid, const char *pass);
 // 串口配网兜底（wifi set / wifi clear / wifi show）。fnos_net_start() 里会自动起。
 void        fnos_wifi_cli_start(void);
 bool        fnos_net_online(void);      // 拿到有效 IPv4 才算在线
+/* 链路代次：每次"拿到 IP"或"链路失效"都 +1。数据层按代次变化丢弃长连接与会话，
+   所以依赖是单向的（data 读 net）；net 不再回调 data。纯内存读，任意任务可调。 */
+uint32_t    fnos_net_link_generation(void);
 // 旧借用API：静态副本，调用方须串行化调用及使用；离线为空，不借用事件写入数组。
 const char *fnos_net_ip(void);          // 点分 IPv4；离线时返回 ""
 int8_t      fnos_net_rssi(void);        // dBm；0 表示未知。纯内存读，UI 可随时调用

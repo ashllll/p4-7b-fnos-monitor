@@ -11,6 +11,7 @@
 #include "fnos_perf.h"
 #include "fnos_wifi_store.h"
 #include "fnos_ui.h"
+#include "fnos_ui_host.h"
 #include "fnos_data.h"
 
 #include <stdio.h>
@@ -34,12 +35,10 @@ static void cmd_shot(fnos_shot_t kind)
        512x300 RGB565 = 300 KB，base64 后 400 KB，115200 下约 35 秒——慢但一次能看清版面。 */
     static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     bool numbers=kind!=FNOS_SHOT_PAGE;
-    fnos_ui_request_shot(kind);
-    for (int i = 0; i < (numbers ? 1600 : 300) && !fnos_ui_shot_done(); ++i) vTaskDelay(pdMS_TO_TICKS(10));
     int w = 0, h = 0;
-    const uint8_t *px = fnos_ui_shot_pixels(&w, &h);
-    if (!px) {
-        printf("截图失败：UI 线程 3 秒内没给出快照（页面还没建起来？）\n");
+    const uint8_t *px = NULL;
+    if (!fnos_ui_shot_take(kind, &px, &w, &h, numbers ? 16000U : 3000U)) {
+        printf("截图失败：UI 线程 %d 秒内没给出快照（页面还没建起来？）\n", numbers ? 16 : 3);
         return;
     }
     /* 一帧 400 KB 要吐 40 秒，期间任何一条日志都会插进 base64 行中间把行撕碎

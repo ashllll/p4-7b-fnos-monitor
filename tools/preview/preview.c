@@ -23,6 +23,7 @@
 #include "fnos_data.h"
 #include "fnos_readout.h"
 #include "fnos_ui.h"
+#include "fnos_ui_host.h"
 #include "fnos_net.h"
 #include "ui_kit/uk_theme.h"
 #include "ui_kit/uk.h"
@@ -405,6 +406,7 @@ static fnos_pair_state_t s_pair_state = FNOS_PAIR_UNPROVISIONED;
 /* 真机上过了重启、旧固件配过的板子：凭据还在、指纹没存 —— 卡片必须还有话说 */
 static bool s_pair_no_fp;
 static char s_pair_msg[112];
+static fnos_pair_fault_t s_pair_fault;
 static uint32_t s_pair_gen;
 
 /* SHA-256 的假指纹：固定值，只为看排版（真机上这个值是证书字节算出来的）*/
@@ -432,6 +434,10 @@ void fnos_pair_view(fnos_pair_view_t *out)
 {
     memset(out, 0, sizeof *out);
     out->state = s_pair_state;
+    out->step = fnos_pair_step_of(s_pair_state);
+    out->accepts = fnos_pair_step_accepts(out->step, s_pair_state == FNOS_PAIR_PROVISIONED);
+    out->fault = s_pair_fault;
+    snprintf(out->advice, sizeof out->advice, "%s", fnos_pair_advice_for(s_pair_fault));
     out->port = 8798;
     snprintf(out->host, sizeof out->host, "%s", "<NAS_IP>");
     /* 没配过对时，真机 fnos_pair_init() 会把 msg 写成"未配对：用编译期默认地址"。
@@ -454,6 +460,7 @@ void fnos_pair_view(fnos_pair_view_t *out)
 }
 void fnos_pair_begin(const char *code)
 {
+    s_pair_fault = FNOS_PAIR_FAULT_NONE;
     snprintf(s_pair_msg, sizeof s_pair_msg, "已取回证书，正在等你就指纹表态（配对码 %s）", code);
     s_pair_state = FNOS_PAIR_CONFIRM;
 }
@@ -461,25 +468,98 @@ void fnos_pair_confirm(bool accept)
 {
     if (!accept) {
         s_pair_state = FNOS_PAIR_UNPROVISIONED;
+        s_pair_fault = FNOS_PAIR_FAULT_NONE;
         snprintf(s_pair_msg, sizeof s_pair_msg, "%s", "已取消：指纹没核对过，什么都没保存");
         return;
     }
     s_pair_state = FNOS_PAIR_PROVISIONED;
+    s_pair_fault = FNOS_PAIR_FAULT_NONE;
     s_pair_gen++;
     snprintf(s_pair_msg, sizeof s_pair_msg, "%s", "配对成功，令牌与证书已保存");
 }
 void fnos_pair_forget(void)
 {
     s_pair_state = FNOS_PAIR_UNPROVISIONED;
+    s_pair_fault = FNOS_PAIR_FAULT_NONE;
     s_pair_gen++;
     snprintf(s_pair_msg, sizeof s_pair_msg, "%s", "已解除配对，回到编译期默认参数");
+}
+
+/* ── 预览场景 ───────────────────────────────────────────────────────
+   环境变量只在 scenario_load() 里读这一次，别处一律读这份快照。
+   以前 45 个 PREVIEW_* 散落在 7.5k 行里，"门禁跑全了没有"要靠 run.sh 手抄一份
+   变量名清单来清场，漏掉一个就从调用方 shell 漏进来（审计 M36：六页图像/溢出/
+   格式残留/点压四项审计全都没跑，脚本照样退 0）。现在 run.sh 用 env -i 起进程，
+   清场是结构性的；新增一个输入只要在这里加一行。 */
+typedef struct {
+    const char *poll_ms, *audit_all, *cardlist, *page_cards, *overlap_trace, *trace_cards,
+               *whoall, *who, *bands_at, *card_overlap, *enter_mid, *probe,
+               *motion, *motion_input, *motion_first_entry, *motion_repeat_target,
+               *motion_responsiveness, *motion_scroll, *motion_step_ms, *motion_hold_ms,
+               *motion_drag_ms, *motion_rapid_ms, *motion_warmup_ms, *motion_response_ms,
+               *motion_complete_ms, *motion_cpu_budget_us,
+               *alloc_fail_at, *alloc_seed_one, *gesture_fps,
+               *partial, *size, *chart_map, *pair_first_entry, *hardware_fixture,
+               *barmap, *data_motion, *numbers, *net_geometry, *refresh_work,
+               *cardmap, *cardmap_at, *palette;
+} preview_scn_t;
+static preview_scn_t scn;
+static bool s_scn_loaded;
+
+static void scenario_load(void)
+{
+    if (s_scn_loaded) return;
+    s_scn_loaded = true;
+    scn.poll_ms               = getenv("PREVIEW_POLL_MS");
+    scn.audit_all             = getenv("PREVIEW_AUDIT_ALL");
+    scn.cardlist              = getenv("PREVIEW_CARDLIST");
+    scn.page_cards            = getenv("PREVIEW_PAGE_CARDS");
+    scn.overlap_trace         = getenv("PREVIEW_OVERLAP_TRACE");
+    scn.trace_cards           = getenv("PREVIEW_TRACE_CARDS");
+    scn.whoall                = getenv("PREVIEW_WHOALL");
+    scn.who                   = getenv("PREVIEW_WHO");
+    scn.bands_at              = getenv("PREVIEW_BANDS_AT");
+    scn.card_overlap          = getenv("PREVIEW_CARD_OVERLAP");
+    scn.enter_mid             = getenv("PREVIEW_ENTER_MID");
+    scn.probe                 = getenv("PREVIEW_PROBE");
+    scn.motion                = getenv("PREVIEW_MOTION");
+    scn.motion_input          = getenv("PREVIEW_MOTION_INPUT");
+    scn.motion_first_entry    = getenv("PREVIEW_MOTION_FIRST_ENTRY");
+    scn.motion_repeat_target  = getenv("PREVIEW_MOTION_REPEAT_TARGET");
+    scn.motion_responsiveness = getenv("PREVIEW_MOTION_RESPONSIVENESS");
+    scn.motion_scroll         = getenv("PREVIEW_MOTION_SCROLL");
+    scn.motion_step_ms        = getenv("PREVIEW_MOTION_STEP_MS");
+    scn.motion_hold_ms        = getenv("PREVIEW_MOTION_HOLD_MS");
+    scn.motion_drag_ms        = getenv("PREVIEW_MOTION_DRAG_MS");
+    scn.motion_rapid_ms       = getenv("PREVIEW_MOTION_RAPID_MS");
+    scn.motion_warmup_ms      = getenv("PREVIEW_MOTION_WARMUP_MS");
+    scn.motion_response_ms    = getenv("PREVIEW_MOTION_RESPONSE_MS");
+    scn.motion_complete_ms    = getenv("PREVIEW_MOTION_COMPLETE_MS");
+    scn.motion_cpu_budget_us  = getenv("PREVIEW_MOTION_CPU_BUDGET_US");
+    scn.alloc_fail_at         = getenv("PREVIEW_ALLOC_FAIL_AT");
+    scn.alloc_seed_one        = getenv("PREVIEW_ALLOC_SEED_ONE");
+    scn.gesture_fps           = getenv("PREVIEW_GESTURE_FPS");
+    scn.partial               = getenv("PREVIEW_PARTIAL");
+    scn.size                  = getenv("PREVIEW_SIZE");
+    scn.chart_map             = getenv("PREVIEW_CHART_MAP");
+    scn.pair_first_entry      = getenv("PREVIEW_PAIR_FIRST_ENTRY");
+    scn.hardware_fixture      = getenv("PREVIEW_HARDWARE_FIXTURE");
+    scn.barmap                = getenv("PREVIEW_BARMAP");
+    scn.data_motion           = getenv("PREVIEW_DATA_MOTION");
+    scn.numbers               = getenv("PREVIEW_NUMBERS");
+    scn.net_geometry          = getenv("PREVIEW_NET_GEOMETRY");
+    scn.refresh_work          = getenv("PREVIEW_REFRESH_WORK");
+    scn.cardmap               = getenv("PREVIEW_CARDMAP");
+    scn.cardmap_at            = getenv("PREVIEW_CARDMAP_AT");
+    scn.palette               = getenv("KK_PALETTE");
 }
 
 #ifndef CONFIG_FNOS_POLL_INTERVAL_MS
 #define CONFIG_FNOS_POLL_INTERVAL_MS 200
 #endif
 unsigned fnos_data_poll_interval_ms(void) {
-    const char *v=getenv("PREVIEW_POLL_MS");
+    scenario_load();
+    const char *v=scn.poll_ms;
     return v && atoi(v)>=(int)FNOS_POLL_INTERVAL_MIN_MS
            ? (unsigned)atoi(v) : CONFIG_FNOS_POLL_INTERVAL_MS;
 }
@@ -584,34 +664,29 @@ static bool preview_snapshot(fnos_status_t *out)
     return true;
 }
 
-/* Mirror publication independently of UI consumption, using the firmware's clock and window. */
+/* Publish through the firmware's readout window: the preview must not restate that arithmetic. */
 static void preview_publish(fnos_status_t *st)
 {
-    static fnos_sample_clock_t clock;
-    static fnos_readings_t reading;
-    static float cpu[FNOS_HIST_MAX], rx[FNOS_HIST_MAX], tx[FNOS_HIST_MAX];
-    static uint32_t intervals[FNOS_HIST_MAX];
-    static int head, count;
+    static fnos_readout_t readout;
     static bool online;
-    bool cached = online && !st->source_ts_ms && !st->source_seq && st->recv_ms == clock.received_ms;
-    if (st->online && !cached && fnos_sample_accept(&clock, st, !online, &reading.interval_ms)) {
+    bool cached = online && !st->source_ts_ms && !st->source_seq && st->recv_ms == readout.clock.received_ms;
+    if (st->online && !cached) {
         bool cpu_live = true, net_live = true;
         for (int i = 0; i < st->nmods; i++) {
             if (!strcmp(st->mods[i].name, "cpu")) cpu_live = !strcmp(st->mods[i].status, "ok");
             if (!strcmp(st->mods[i].name, "net")) net_live = !strcmp(st->mods[i].status, "ok");
         }
-        cpu[head] = cpu_live ? st->cpu.pct : NAN;
-        rx[head] = net_live ? st->net.rx_kbs : NAN;
-        tx[head] = net_live ? st->net.tx_kbs : NAN;
-        intervals[head] = reading.interval_ms;
-        if (count < FNOS_HIST_MAX) count++;
-        reading.cpu = fnos_readout_average(cpu, intervals, head, count);
-        reading.rx = fnos_readout_average(rx, intervals, head, count);
-        reading.tx = fnos_readout_average(tx, intervals, head, count);
-        head = (head + 1) % FNOS_HIST_MAX;
+        fnos_sample_t sample = {
+            .cpu = cpu_live ? st->cpu.pct : NAN,
+            .mem = NAN,
+            .rx_kbs = net_live ? st->net.rx_kbs : NAN,
+            .tx_kbs = net_live ? st->net.tx_kbs : NAN,
+            .temp_max = NAN,
+        };
+        fnos_readout_accept(&readout, st, !online, &sample);
     }
     online = st->online;
-    st->readout = reading;
+    st->readout = fnos_readout_readings(&readout.window);
 }
 
 bool fnos_data_get(fnos_status_t *out)
@@ -811,7 +886,7 @@ static void audit_bounds(lv_obj_t *o)
                 /* PREVIEW_AUDIT_ALL=1：一次跑完所有几何违规再退出（默认仍然首错即停，
                    因为首错即停能最快定位）。整版重排时会同时冒出十几处越界，
                    逐个 abort 会让"改一处→重跑→再见下一处"变成十几轮。 */
-                if (getenv("PREVIEW_AUDIT_ALL")) s_audit_fail++; else abort();
+                if (scn.audit_all) s_audit_fail++; else abort();
             }
         }
         audit_bounds(ch);
@@ -863,7 +938,7 @@ static void audit_page_fit(const char *name)
     fprintf(stderr, "page overflows viewport: \"%s\" page=[%d,%d]-[%d,%d] scroll=%d top=%d bottom=%d\n",
             name, (int)a.x1, (int)a.y1, (int)a.x2, (int)a.y2,
             (int)(top + bottom), (int)top, (int)bottom);
-    if (getenv("PREVIEW_AUDIT_ALL")) s_audit_fail++; else abort();
+    if (scn.audit_all) s_audit_fail++; else abort();
 }
 
 /* A translated page may legitimately cross the viewport edge. Start the bounds
@@ -907,7 +982,7 @@ static void audit_list_floors(lv_obj_t *o, const char *name)
             lv_obj_get_coords(o, &a);
             fprintf(stderr, "  → 清单容器至少要完整露出 %d 项（项高实测 %d px，含行距）\n",
                     (int)items, (int)((floor_h - (items - 1) * lv_obj_get_style_pad_row(o, 0)) / items));
-            if (getenv("PREVIEW_AUDIT_ALL")) s_audit_fail++; else abort();
+            if (scn.audit_all) s_audit_fail++; else abort();
         }
         return;   /* 池里不会再套池 */
     }
@@ -1336,7 +1411,7 @@ static void audit_card_overlap(lv_obj_t *page)
             collect_cards(pg, pg);
         }
     }
-    if (getenv("PREVIEW_CARDLIST")) {
+    if (scn.cardlist) {
         for (int k = 0; k < s_cardn; k++) {
             lv_area_t ca;
             lv_obj_get_coords(s_cardlist[k], &ca);
@@ -1484,15 +1559,15 @@ static int audit_surface_styles(lv_obj_t *o, const char *name)
 
 static void snapshot(const char *name)
 {
-    if (getenv("PREVIEW_PAGE_CARDS")) {
-        int idx = atoi(getenv("PREVIEW_PAGE_CARDS"));
+    if (scn.page_cards) {
+        int idx = atoi(scn.page_cards);
         if (idx >= 0) {
             int want = idx;
             lv_obj_t *page = page_by_index(lv_screen_active(), &want);
             if (page) dump_page_cards(page, idx);
         }
     }
-    if (getenv("PREVIEW_OVERLAP_TRACE")) {
+    if (scn.overlap_trace) {
         fprintf(stderr, "=== suspects @ %s ===\n", name);
         {   /* 每页几张卡、页是否隐藏：一眼看出"跨页假重叠" */
             lv_obj_t *scr = lv_screen_active();
@@ -1506,17 +1581,17 @@ static void snapshot(const char *name)
         }
         dump_overlap_suspects(lv_screen_active(), 0);
     }
-    if (getenv("PREVIEW_TRACE_CARDS")) {
+    if (scn.trace_cards) {
         fprintf(stderr, "=== trace %s ===\n", name);
         trace_cards(lv_screen_active(), 0);
     }
     {   /* 卡片重叠审计报坐标时，把所有"同尺寸或覆盖该区域"的卡连父对象一起列出来 */
-        const char *who = getenv("PREVIEW_WHOALL");
+        const char *who = scn.whoall;
         if (who) { int w = 0, h = 0; if (sscanf(who, "%dx%d", &w, &h) == 2) { fprintf(stderr, "=== who %dx%d ===\n", w, h); dump_cards_named(lv_screen_active(), w, h); } }
     }
-    if (getenv("PREVIEW_WHO")) {
+    if (scn.who) {
         int w = 0, h = 0;
-        if (sscanf(getenv("PREVIEW_WHO"), "%dx%d", &w, &h) == 2) dump_cards_named(lv_screen_active(), w, h);
+        if (sscanf(scn.who, "%dx%d", &w, &h) == 2) dump_cards_named(lv_screen_active(), w, h);
     }
     if (++s_snap_n == s_cardmap_at) { fnos_ui_dump_card_map(); }
     /* PREVIEW_BARMAP=<file>：每个快照都把**这一帧**的卡片几何 + 滚动条事实追加进去。
@@ -1533,7 +1608,7 @@ static void snapshot(const char *name)
     {   /* PREVIEW_BANDS_AT=<快照名子串>：打印活动页的纵向预算 —— 页高、
            每个直接子对象的实际高 / min_height / flex_grow。
            用来定位"页底把内容切掉"这类问题（内容超过页高时 LVGL 只裁不报）。 */
-        const char *want = getenv("PREVIEW_BANDS_AT");
+        const char *want = scn.bands_at;
         if (want && strstr(name, want)) {
             lv_obj_t *scr = lv_screen_active();
             for (uint32_t k = 0; k < lv_obj_get_child_count(scr); k++) {
@@ -1584,7 +1659,7 @@ static void snapshot(const char *name)
        文字被压住一定报得出来，图形被压住则由 `audit_bounds` 兜住。
        一条会把好人误伤的检查，比没有这条检查更糟：它逼着人改坏版面去迁就它。 */
     if (!s_motion_frame) {
-        if (getenv("PREVIEW_CARD_OVERLAP")) audit_card_overlap(lv_screen_active());
+        if (scn.card_overlap) audit_card_overlap(lv_screen_active());
         audit_text_overlap(lv_screen_active());
         report_contrast(name);
     }
@@ -1641,7 +1716,7 @@ static void run_state(preview_state_t st, int index)
         fnos_ui_set_page(p);
         /* 换页入场插在"推进到稳态"之前：只走 60ms（160ms 淡入的中段），
            并且跳过 settle，才截得到动画本身。默认不跑，免得污染 57 张基线。 */
-        const char *mid = getenv("PREVIEW_ENTER_MID");
+        const char *mid = scn.enter_mid;
         if (mid && p == atoi(mid)) {
             vtick_advance(60);
             lv_timer_handler();
@@ -1655,7 +1730,7 @@ static void run_state(preview_state_t st, int index)
         lv_timer_handler();
         char name[64];
         snprintf(name, sizeof name, "%02d-%s-p%d", index, state_name(st), p);
-        if (getenv("PREVIEW_PROBE") && p == atoi(getenv("PREVIEW_PROBE"))) {
+        if (scn.probe && p == atoi(scn.probe)) {
             printf("=== probe page %d ===\n", p);
             probe_tree(lv_screen_active(), 0);
         }
@@ -2197,6 +2272,7 @@ static void verify_page_readout_frames(fnos_status_t *f)
 
 #include "disk_motion_regression.h"
 #include "readout_slew_regression.h"
+#include "readout_ring_regression.h"
 
 /* Use the actual labels and the display clock. A sustained step fills five seconds of samples. */
 static void verify_readout_window(void)
@@ -2461,6 +2537,7 @@ static void verify_readout_window(void)
     s_state = previous_state;
     uk_motion_set_reduced(false);
     verify_readout_slew();
+    verify_readout_ring();
     verify_disk_readout_frames();
     verify_page_readout_frames(&f);
     uk_motion_set_reduced(reduced);
@@ -4411,6 +4488,7 @@ static void verify_pair_messages(void)
     int shown = 0;
     for (int i = 0; i < PAIR_MSG_COUNT; i++) {
         s_pair_state = (fnos_pair_state_t)PAIR_MSGS[i].state;
+        s_pair_fault = (fnos_pair_fault_t)PAIR_MSGS[i].fault;
         snprintf(s_pair_msg, sizeof s_pair_msg, "%s", PAIR_MSGS[i].msg);
         vtick_advance(500);               /* 走一遍真实的刷新路径（ui_tick 挂在这上面） */
         lv_timer_handler();
@@ -4438,6 +4516,7 @@ static void verify_pair_messages(void)
     printf("checks: %d pairing state/message cases audited with visible branch assertions PASS\n", shown);
     /* 留一张 FAILED 的样张：这条分支以前从来没有出现在任何图里 */
     s_pair_state = FNOS_PAIR_FAILED;
+    s_pair_fault = FNOS_PAIR_FAULT_STORAGE;
     snprintf(s_pair_msg, sizeof s_pair_msg, "%s", "配对成功但写入 NVS 失败");
     vtick_advance(500);
     lv_timer_handler();
@@ -4930,11 +5009,13 @@ static void verify_pairing(void)
     lv_obj_get_coords(key, &kr); lv_obj_get_coords(key_label, &lr);
     assert(abs((kr.y1 + kr.y2) - (lr.y1 + lr.y2)) <= 2);
     s_pair_state = FNOS_PAIR_FETCHING;
+    s_pair_fault = FNOS_PAIR_FAULT_NONE;
     snprintf(s_pair_msg, sizeof s_pair_msg, "%s", "正在从 NAS 取证书…");
     vtick_advance(500); lv_timer_handler();
     snapshot("07-pair-busy");
     assert(!visible_text(lv_screen_active(), "配对码"));
     s_pair_state = FNOS_PAIR_UNPROVISIONED;
+    s_pair_fault = FNOS_PAIR_FAULT_NONE;
     s_pair_msg[0] = 0;
     vtick_advance(500); lv_timer_handler();
 
@@ -5046,15 +5127,15 @@ static void audit_never_visible(lv_obj_t *o)
    terminal frames still run every existing snapshot geometry/touch audit. */
 static fnos_status_t s_motion_fixture;
 
-static unsigned motion_ms(const char *name, unsigned fallback, bool allow_zero)
+/* text 是场景里已经解析好的值（NULL = 没设）；label 只用于报错。 */
+static unsigned motion_ms(const char *text, const char *label, unsigned fallback, bool allow_zero)
 {
-    const char *text = getenv(name);
     if (!text) return fallback;
     char *end = NULL;
     errno = 0;
     unsigned long value = strtoul(text, &end, 10);
     if (errno || end == text || *end || value > 10000 || (!allow_zero && !value)) {
-        fprintf(stderr, "%s: expected %s0..10000 milliseconds\n", name, allow_zero ? "" : ">");
+        fprintf(stderr, "%s: expected %s0..10000 milliseconds\n", label, allow_zero ? "" : ">");
         exit(1);
     }
     return (unsigned)value;
@@ -5062,7 +5143,7 @@ static unsigned motion_ms(const char *name, unsigned fallback, bool allow_zero)
 
 static void motion_prepare(void)
 {
-    if (!getenv("PREVIEW_MOTION") && !getenv("PREVIEW_DATA_MOTION") && !getenv("PREVIEW_REFRESH_WORK")) return;
+    if (!scn.motion && !scn.data_motion && !scn.refresh_work) return;
     /* Freeze both clock-dependent telemetry text and the history cursor; advancing
        native LVGL time must not manufacture new NAS samples or change freshness. */
     s_motion_clock_us = 1000000000LL;
@@ -5380,8 +5461,8 @@ static void motion_response_probe(motion_record_t *record, int base, int target,
 {
     assert(target == (base + 1) % FNOS_UI_PAGE_COUNT &&
            "response probe requires the next public navigation page");
-    unsigned response_budget = motion_ms("PREVIEW_MOTION_RESPONSE_MS", 32, true);
-    unsigned complete_budget = motion_ms("PREVIEW_MOTION_COMPLETE_MS", 180, true);
+    unsigned response_budget = motion_ms(scn.motion_response_ms, "PREVIEW_MOTION_RESPONSE_MS", 32, true);
+    unsigned complete_budget = motion_ms(scn.motion_complete_ms, "PREVIEW_MOTION_COMPLETE_MS", 180, true);
     bool enforce = response_budget || complete_budget;
     char path[512];
     snprintf(path, sizeof path, "%s/response.csv", s_outdir);
@@ -5590,7 +5671,7 @@ static void motion_third_target(motion_record_t *record, int base, int target)
 
 static void record_motion(lv_indev_t *pointer)
 {
-    const char *sequence = getenv("PREVIEW_MOTION");
+    const char *sequence = scn.motion;
     assert(sequence);
     size_t count = 1;
     for (const char *p = sequence; *p; p++) if (*p == ',') count++;
@@ -5619,30 +5700,30 @@ static void record_motion(lv_indev_t *pointer)
         exit(1);
     }
 
-    const char *input = getenv("PREVIEW_MOTION_INPUT");
+    const char *input = scn.motion_input;
     if (input && strcmp(input, "swipe") && strcmp(input, "api")) {
         fputs("PREVIEW_MOTION_INPUT: expected swipe or api\n", stderr);
         exit(1);
     }
     motion_record_t record = {
         .pointer = pointer,
-        .step = motion_ms("PREVIEW_MOTION_STEP_MS", 40, false),
-        .hold = motion_ms("PREVIEW_MOTION_HOLD_MS", 800, false),
-        .drag = motion_ms("PREVIEW_MOTION_DRAG_MS", 120, false),
-        .rapid = motion_ms("PREVIEW_MOTION_RAPID_MS", 40, true),
-        .warmup = motion_ms("PREVIEW_MOTION_WARMUP_MS", 3000, false),
+        .step = motion_ms(scn.motion_step_ms, "PREVIEW_MOTION_STEP_MS", 40, false),
+        .hold = motion_ms(scn.motion_hold_ms, "PREVIEW_MOTION_HOLD_MS", 800, false),
+        .drag = motion_ms(scn.motion_drag_ms, "PREVIEW_MOTION_DRAG_MS", 120, false),
+        .rapid = motion_ms(scn.motion_rapid_ms, "PREVIEW_MOTION_RAPID_MS", 40, true),
+        .warmup = motion_ms(scn.motion_warmup_ms, "PREVIEW_MOTION_WARMUP_MS", 3000, false),
         .swipe = !input || !strcmp(input, "swipe"),
     };
-    bool first_entry = getenv("PREVIEW_MOTION_FIRST_ENTRY") &&
-                       !strcmp(getenv("PREVIEW_MOTION_FIRST_ENTRY"), "1");
+    bool first_entry = scn.motion_first_entry &&
+                       !strcmp(scn.motion_first_entry, "1");
     if (first_entry && (record.swipe || count != 3 || pages[0] != pages[2])) {
         fputs("PREVIEW_MOTION_FIRST_ENTRY: use API input with base,target,base sequence\n", stderr);
         exit(1);
     }
-    bool repeat_target = getenv("PREVIEW_MOTION_REPEAT_TARGET") &&
-                         !strcmp(getenv("PREVIEW_MOTION_REPEAT_TARGET"), "1");
-    bool response_probe = getenv("PREVIEW_MOTION_RESPONSIVENESS") &&
-                          !strcmp(getenv("PREVIEW_MOTION_RESPONSIVENESS"), "1");
+    bool repeat_target = scn.motion_repeat_target &&
+                         !strcmp(scn.motion_repeat_target, "1");
+    bool response_probe = scn.motion_responsiveness &&
+                          !strcmp(scn.motion_responsiveness, "1");
     char path[512];
     snprintf(path, sizeof path, "%s/motion.csv", s_outdir);
     record.timeline = fopen(path, "w");
@@ -5703,7 +5784,7 @@ static void record_motion(lv_indev_t *pointer)
         assert(!memcmp(baseline, s_frame, bytes));
     }
 
-    const char *scroll_probe = getenv("PREVIEW_MOTION_SCROLL");
+    const char *scroll_probe = scn.motion_scroll;
     if (scroll_probe && !strcmp(scroll_probe, "1")) {
         /* Search the active content page: the shell/navigation may also report
            overflow, but dragging a navigation button tests a different action. */
@@ -5818,7 +5899,7 @@ static void record_motion(lv_indev_t *pointer)
                 motion_page_at_rest(returned, departed) &&
                 motion_min_content_opa(returned) == LV_OPA_COVER) complete = (int)t;
         }
-        unsigned budget = motion_ms("PREVIEW_MOTION_COMPLETE_MS", 180, true);
+        unsigned budget = motion_ms(scn.motion_complete_ms, "PREVIEW_MOTION_COMPLETE_MS", 180, true);
         printf("response: rapid final redirect complete=%dms\n", complete);
         if (budget) assert(complete >= 0 && (unsigned)complete <= budget);
     } else motion_wait(&record, record.hold, "rapid-back", true);
@@ -5922,9 +6003,9 @@ static void hardware_inventory(const char *path)
     fixture.recv_ms=esp_timer_get_time()/1000; fixture.ok_count=1;
     s_override_status=&fixture;
     wifi_stub(true,true,"PREVIEW-LAN",NULL);
-    const char *failure=getenv("PREVIEW_ALLOC_FAIL_AT");
+    const char *failure=scn.alloc_fail_at;
     if (failure) {
-        if (getenv("PREVIEW_ALLOC_SEED_ONE")) {
+        if (scn.alloc_seed_one) {
             fnos_status_t seed={0};
             must_parse_fixture("{\"ready\":true,\"host\":\"seed\",\"vols\":[{\"mnt\":\"seed-volume\"}],\"raid\":[{\"dev\":\"seed-array\"}],\"disks\":[{\"dev\":\"seed-disk\"}],\"docker\":[{\"n\":\"seed-service\"}],\"alerts\":[{\"m\":\"seed-event\"}],\"temps\":[{\"dev\":\"seed-sensor\",\"dn\":\"seed-model\",\"ch\":\"seed-channel\",\"c\":40}],\"net\":{\"if\":\"seed-port\"}}",&seed,"seed 夹具");
             seed.ever_ok=seed.online=true;
@@ -6611,7 +6692,7 @@ static void verify_motion_scroll_cost(lv_indev_t *touch)
     int32_t px_sample = points > 2 ? content_w / (int32_t)(points - 2) : 0;
     assert(px_sample > 0 && "chart must expose a horizontal travel scale");
     /* 默认全速；PREVIEW_GESTURE_FPS=30 走同一探针的可复现对照。 */
-    const char *cap_env = getenv("PREVIEW_GESTURE_FPS");
+    const char *cap_env = scn.gesture_fps;
     uint32_t cap = cap_env && *cap_env ? (uint32_t)strtoul(cap_env, NULL, 10) : 0;
     uk_trend_set_gesture_fps(cap);
     lv_obj_add_event_cb(chart, motion_chart_draw_cb, LV_EVENT_DRAW_MAIN_BEGIN, NULL);
@@ -6679,8 +6760,8 @@ static void verify_motion_scroll_cost(lv_indev_t *touch)
     }
     qsort(cpu, (size_t)n, sizeof cpu[0], motion_cmp_double);
     double p50 = cpu[n / 2], p95 = cpu[(n * 95) / 100];
-    long budget = getenv("PREVIEW_MOTION_CPU_BUDGET_US")
-        ? atol(getenv("PREVIEW_MOTION_CPU_BUDGET_US")) : 0;
+    long budget = scn.motion_cpu_budget_us
+        ? atol(scn.motion_cpu_budget_us) : 0;
     printf("motion-scroll-cost: jump=%d moved=%d still=%d back=%d max_step=%d draws=%u "
            "gesture_fps=%u cpu_p50_us=%.1f cpu_p95_us=%.1f cpu_budget_us=%ld\n",
            jump, moved, still, back, max_step, s_motion_chart_draws,
@@ -7251,7 +7332,7 @@ static void verify_refresh_work(void)
         }
         /* Four unchanged home ticks must paint less than one entire frame.
            Full render mode deliberately flushes all pixels and is excluded. */
-        if (page == 0 && getenv("PREVIEW_PARTIAL"))
+        if (page == 0 && scn.partial)
             assert(s_flushed_pixels < (uint64_t)s_scr_w * s_scr_h);
         if (home_card) lv_obj_remove_event_cb(home_card, refresh_work_event);
         if (inventory) lv_obj_remove_event_cb(inventory, refresh_work_event);
@@ -7309,6 +7390,7 @@ static void verify_refresh_work(void)
 
 int main(int argc, char **argv)
 {
+    scenario_load();   /* 任何 scn.* 读取之前先读环境一次 */
     if (argc > 1) s_outdir = argv[1];
     if (mkdir(s_outdir, 0755) != 0 && errno != EEXIST) {
         fprintf(stderr, "FAIL: cannot create preview output directory\n");
@@ -7326,7 +7408,7 @@ int main(int argc, char **argv)
     lv_tick_set_cb(vtick_get);
     lv_delay_set_cb(vdelay);
     /* PREVIEW_SIZE=WxH：分辨率自适应取证（默认跟板子一致 1024×600） */
-    const char *sz = getenv("PREVIEW_SIZE");
+    const char *sz = scn.size;
     if (sz) {
         char *mid = NULL, *end = NULL;
         errno = 0;
@@ -7344,7 +7426,7 @@ int main(int argc, char **argv)
     lv_display_t *d = lv_display_create(s_scr_w, s_scr_h);
     _Alignas(LV_DRAW_BUF_ALIGN) static uint16_t buf[SCR_MAX_W * SCR_MAX_H];
     lv_display_set_color_format(d, LV_COLOR_FORMAT_RGB565);
-    if (getenv("PREVIEW_PARTIAL"))
+    if (scn.partial)
         lv_display_set_buffers(d,buf,NULL,(size_t)s_scr_w*50*sizeof(uint16_t),LV_DISPLAY_RENDER_MODE_PARTIAL);
     else lv_display_set_buffers(d, buf, NULL, sizeof buf, LV_DISPLAY_RENDER_MODE_FULL);
     lv_display_set_flush_cb(d, flush_cb);
@@ -7360,74 +7442,74 @@ int main(int argc, char **argv)
 #ifndef CONFIG_FNOS_PALETTE
 #define CONFIG_FNOS_PALETTE "cuktech-console"
 #endif
-    const char *palette = getenv("KK_PALETTE");
+    const char *palette = scn.palette;
     fnos_ui_theme_use(palette && palette[0] ? palette : CONFIG_FNOS_PALETTE);
     fprintf(stderr, "palette: %s\n", fnos_ui_theme_name());
 
-    if (getenv("PREVIEW_CHART_MAP")) { verify_chart_mapping(); return preview_finish(); }
+    if (scn.chart_map) { verify_chart_mapping(); return preview_finish(); }
     motion_prepare();
     /* First NAS pairing on an already configured network, without relying on
        verify_transitions() to set up the Wi-Fi fixture first. */
-    if (getenv("PREVIEW_PAIR_FIRST_ENTRY") || getenv("PREVIEW_HARDWARE_FIXTURE"))
+    if (scn.pair_first_entry || scn.hardware_fixture)
         wifi_stub(true, true, "PREVIEW-LAN", NULL);
     /* PREVIEW_BARMAP=<file>：逐帧写（见 snapshot()）。渲染时开一次，审计就按帧取依据；
        打不开就是硬失败 —— 静默少了逐帧表，审计会退回"启动态几何审全部帧"的老毛病。 */
-    {   const char *bp = getenv("PREVIEW_BARMAP");
+    {   const char *bp = scn.barmap;
         if (bp && *bp) {
             s_barmap = fopen(bp, "w");
             if (!s_barmap) { fprintf(stderr, "FAIL: 打不开逐帧滚动条表 %s\n", bp); return 1; }
         }
     }
 
-    if (getenv("PREVIEW_DATA_MOTION") && !strcmp(getenv("PREVIEW_DATA_MOTION"), "narrow")) {
+    if (scn.data_motion && !strcmp(scn.data_motion, "narrow")) {
         record_narrowing(); return preview_finish();
     }
-    if (getenv("PREVIEW_NUMBERS")) { record_numbers(); return preview_finish(); }
+    if (scn.numbers) { record_numbers(); return preview_finish(); }
     fnos_ui_create();
-    if (getenv("PREVIEW_NET_GEOMETRY")) {
-        verify_net_geometry(getenv("PREVIEW_NET_GEOMETRY"));
+    if (scn.net_geometry) {
+        verify_net_geometry(scn.net_geometry);
         return preview_finish();
     }
-    if (getenv("PREVIEW_REFRESH_WORK")) { verify_refresh_work(); return preview_finish(); }
-    if (getenv("PREVIEW_DATA_MOTION")) {
-        if (!strcmp(getenv("PREVIEW_DATA_MOTION"), "temperature")) verify_temperature_colors();
-        else if (!strcmp(getenv("PREVIEW_DATA_MOTION"), "range")) verify_product_range_motion();
-        else if (!strcmp(getenv("PREVIEW_DATA_MOTION"), "capacity")) verify_usage_colors();
-        else if (!strcmp(getenv("PREVIEW_DATA_MOTION"), "boot-wifi")) verify_boot_wifi_motion();
-        else if (!strcmp(getenv("PREVIEW_DATA_MOTION"), "overlays")) verify_overlay_motion(touch);
-        else if (!strcmp(getenv("PREVIEW_DATA_MOTION"), "reduced")) verify_runtime_reduced_motion(touch);
-        else if (!strcmp(getenv("PREVIEW_DATA_MOTION"), "stream")) record_streaming();
-        else if (!strcmp(getenv("PREVIEW_DATA_MOTION"), "motion-scroll-cost")) verify_motion_scroll_cost(touch);
-        else if (!strcmp(getenv("PREVIEW_DATA_MOTION"), "readout-slew")) verify_readout_slew();
-        else if (!strcmp(getenv("PREVIEW_DATA_MOTION"), "readouts")) verify_readout_window();
+    if (scn.refresh_work) { verify_refresh_work(); return preview_finish(); }
+    if (scn.data_motion) {
+        if (!strcmp(scn.data_motion, "temperature")) verify_temperature_colors();
+        else if (!strcmp(scn.data_motion, "range")) verify_product_range_motion();
+        else if (!strcmp(scn.data_motion, "capacity")) verify_usage_colors();
+        else if (!strcmp(scn.data_motion, "boot-wifi")) verify_boot_wifi_motion();
+        else if (!strcmp(scn.data_motion, "overlays")) verify_overlay_motion(touch);
+        else if (!strcmp(scn.data_motion, "reduced")) verify_runtime_reduced_motion(touch);
+        else if (!strcmp(scn.data_motion, "stream")) record_streaming();
+        else if (!strcmp(scn.data_motion, "motion-scroll-cost")) verify_motion_scroll_cost(touch);
+        else if (!strcmp(scn.data_motion, "readout-slew")) verify_readout_slew();
+        else if (!strcmp(scn.data_motion, "readouts")) verify_readout_window();
         else record_data_numbers();
         return preview_finish();
     }
 
     /* 卡片几何的"唯一来源"：把已建好的卡片按真实 coords 吐出来，
        看门狗（scroll_gap.js）读它。手抄一张卡片表 → 抄错一次就报 15 处假不合格。 */
-    if (getenv("PREVIEW_CARDMAP")) {
+    if (scn.cardmap) {
         fnos_ui_dump_card_map();
         return preview_finish();
     }
     /* PREVIEW_CARDMAP_AT=<n>：在第 n 次 snapshot 之前再吐一遍卡片几何，
        用来核对"建树那一刻"与"跑完状态之后"的 coords 是否一致 —— 曾经差过 76px，
        看门狗拿到的 y 因此是错的。 */
-    s_cardmap_at = getenv("PREVIEW_CARDMAP_AT") ? atoi(getenv("PREVIEW_CARDMAP_AT")) : -1;
+    s_cardmap_at = scn.cardmap_at ? atoi(scn.cardmap_at) : -1;
 
-    if (getenv("PREVIEW_MOTION")) {
+    if (scn.motion) {
         record_motion(touch);
         return preview_finish();
     }
-    if (getenv("PREVIEW_PAIR_FIRST_ENTRY")) {
+    if (scn.pair_first_entry) {
         verify_pairing();
         verify_pair_messages();
         puts("checks: first pairing entry and all pairing stages PASS");
         return preview_finish();
     }
 
-    if (getenv("PREVIEW_HARDWARE_FIXTURE")) {
-        hardware_inventory(getenv("PREVIEW_HARDWARE_FIXTURE"));
+    if (scn.hardware_fixture) {
+        hardware_inventory(scn.hardware_fixture);
         return preview_finish();
     }
 

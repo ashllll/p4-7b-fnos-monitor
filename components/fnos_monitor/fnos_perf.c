@@ -23,6 +23,7 @@
 #endif
 
 #include "fnos_ui.h"
+#include "fnos_ui_host.h"
 #include "ui_kit/uk.h"
 
 static const char *TAG = "perf";

@@ -206,49 +206,6 @@ lv_obj_t *uk_row_box(lv_obj_t *content, int32_t grow)
     return r;
 }
 
-/* ── 12 栅格 ──────────────────────────────────────────────────────────
-   “一排里谁宽谁窄”用列数份额表达：格子拿到 flex grow = 自己的列数，
-   LVGL 对 grow 条目直接按 grow 值分剩余宽度（看不到内容宽），于是 span/12
-   就是列宽比——不需要主机侧解坐标。行高仍由内容决定；要“同排等高”
-   调 uk_grid_equalize()（只改高度，不改宽度）。 */
-lv_obj_t *uk_grid_row(lv_obj_t *parent, int32_t grow)
-{
-    lv_obj_t *r = uk_row_box(parent, grow);
-    lv_obj_set_style_pad_column(r, UK_CARD_GAP, 0);
-    lv_obj_set_style_min_height(r, 0, 0);
-    lv_obj_clear_flag(r, LV_OBJ_FLAG_SCROLLABLE);
-    return r;
-}
-
-void uk_grid_span(lv_obj_t *item, int32_t span)
-{
-    if (!item) return;
-    if (span < 1) span = 1;
-    if (span > UK_GRID_COLS) span = UK_GRID_COLS;
-    lv_obj_set_flex_grow(item, (uint8_t)span);
-    lv_obj_set_style_min_width(item, 0, 0);
-}
-
-void uk_grid_equalize(lv_obj_t *row)
-{
-    if (!row) return;
-    lv_obj_update_layout(row);
-    int32_t max_h = 0;
-    uint32_t n = lv_obj_get_child_count(row);
-    for (uint32_t i = 0; i < n; i++) {
-        lv_obj_t *c = lv_obj_get_child(row, i);
-        if (lv_obj_has_flag(c, LV_OBJ_FLAG_HIDDEN)) continue;
-        int32_t h = lv_obj_get_height(c);
-        if (h > max_h) max_h = h;
-    }
-    if (max_h <= 0) return;
-    for (uint32_t i = 0; i < n; i++) {
-        lv_obj_t *c = lv_obj_get_child(row, i);
-        if (lv_obj_has_flag(c, LV_OBJ_FLAG_HIDDEN)) continue;
-        if (lv_obj_get_height(c) != max_h) lv_obj_set_height(c, max_h);
-    }
-}
-
 /* 卡头左侧的透明占位：grow 1、基准宽 0，与右侧备注标签对半分余量。 */
 static lv_obj_t *head_lead(lv_obj_t *head)
 {
@@ -593,18 +550,12 @@ void uk_row_set(uk_row_t *r, const char *l1, const char *l2,
     if (!animate) uk_anim_settle(r->row);
 }
 
-void uk_row_show(uk_row_t *r, bool show)
-{
-    if (!r || !r->row) return;
-    if (show) lv_obj_remove_flag(r->row, LV_OBJ_FLAG_HIDDEN);
-    else      lv_obj_add_flag(r->row, LV_OBJ_FLAG_HIDDEN);
-}
-
 /* ── 自适应池 ─────────────────────────────────────────────────────── */
 #define UK_COL_FLAG LV_OBJ_FLAG_USER_1      /* 标在列容器上：和"条目"区分开 */
 
 typedef struct {
     int32_t min_col_w, cols, shown, no_stretch;
+    int32_t measured_cols;   /* last uk_pool_measure_changed() prediction for this pool */
 #ifdef FNOS_UI_TESTING
     int32_t relayouts;
 #endif
@@ -649,7 +600,6 @@ lv_obj_t *uk_pool_create(lv_obj_t *parent, int32_t min_col_w)
     return p;
 }
 
-void uk_pool_add(lv_obj_t *pool, lv_obj_t *child) { lv_obj_set_parent(child, pool); }
 int32_t uk_pool_cols(lv_obj_t *pool)
 { uk_pool_t *st=lv_obj_get_user_data(pool); return st ? st->cols : 0; }
 int32_t uk_pool_shown(lv_obj_t *pool)
@@ -808,6 +758,42 @@ int32_t uk_pool_width_cols(lv_obj_t *pool)
     return cols;
 }
 
+/* 行宽只由池宽、列数与列距决定。预测（uk_pool_measure）与实际布局共用这一处，
+   否则两处各算一遍，改一处另一处就开始漂。 */
+static int32_t pool_row_w(lv_obj_t *pool, int32_t cols)
+{
+    int32_t w = lv_obj_get_content_width(pool);
+    int32_t gap = lv_obj_get_style_pad_column(pool, 0);
+    if (cols < 1) cols = 1;
+    return w > 0 ? (w - gap * (cols - 1)) / cols : 0;
+}
+
+/* 这个池在 want 行以内会拿到的列数与行宽；池可以还是空的（预建母体里按宽度解）。
+   纯查询：不改变池状态，量几何的调用方（例如判断现有行是否已经排好）可以随手调。 */
+void uk_pool_measure(lv_obj_t *pool, int32_t want, int32_t *out_cols, int32_t *out_row_w)
+{
+    int32_t cols = pool ? uk_pool_width_cols(pool) : 0;
+    if (cols < 1) cols = 1;
+    if (want > 0 && cols > want) cols = want;
+    int32_t rw = pool ? pool_row_w(pool, cols) : 0;
+    if (rw < 1) rw = pool ? lv_obj_get_content_width(pool) : 0;
+    if (out_cols) *out_cols = cols;
+    if (out_row_w) *out_row_w = rw;
+}
+
+/* 预测列数相对上一次“显式检测”变了吗：池自己记着上一次的值，调用方不必再存一份。
+   第一次调用总是 false（还没有可比的上一次）。 */
+bool uk_pool_measure_changed(lv_obj_t *pool, int32_t want, int32_t *out_row_w)
+{
+    int32_t cols = 0;
+    uk_pool_measure(pool, want, &cols, out_row_w);
+    uk_pool_t *st = pool ? lv_obj_get_user_data(pool) : NULL;
+    if (!st) return false;
+    bool changed = st->measured_cols > 0 && cols != st->measured_cols;
+    st->measured_cols = cols;
+    return changed;
+}
+
 /* Row-major cards wrap at the available width. Counts and heights are data,
    and every item remains reachable through one vertical viewport. */
 void uk_pool_relayout(lv_obj_t *pool, int32_t min_col_w, bool data_fit, lv_obj_t *note)
@@ -835,7 +821,7 @@ void uk_pool_relayout(lv_obj_t *pool, int32_t min_col_w, bool data_fit, lv_obj_t
     if (cols_max<1) cols_max=1;
     if (n && cols_max>n) cols_max=n;
     if (cols_max<cols) cols_max=cols;
-    int32_t cw=(w-gap*(cols-1))/cols;
+    int32_t cw=pool_row_w(pool,cols);
     for (int32_t i=0;i<n;i++) {
         lv_obj_t *it=lv_obj_get_child(pool,i);
         lv_obj_remove_flag(it,LV_OBJ_FLAG_HIDDEN);
@@ -861,7 +847,7 @@ void uk_pool_relayout(lv_obj_t *pool, int32_t min_col_w, bool data_fit, lv_obj_t
         int32_t rows=(n+cols-1)/cols;
         if (rows*(row_h+base_gap)-base_gap<=h_avail) break;
         cols++;
-        cw=(w-gap*(cols-1))/cols;
+        cw=pool_row_w(pool,cols);
         for (int32_t i=0;i<n;i++) lv_obj_set_width(lv_obj_get_child(pool,i),cw);
         lv_obj_update_layout(pool);
         row_h=0;
@@ -1713,22 +1699,6 @@ static void reveal_anim_cb(void *obj, int32_t value)
     lv_obj_set_style_border_opa(panel, UK_EDGE_OPA + (LV_OPA_60 - UK_EDGE_OPA) * (255 - value) / 255, 0);
     for (uint32_t i = 0; i < lv_obj_get_child_count(panel); i++)
         lv_obj_set_style_opa(lv_obj_get_child(panel, i), (lv_opa_t)value, 0);
-}
-
-void uk_anim_reveal(lv_obj_t *panel, uint32_t ms, uint32_t delay_ms)
-{
-    if (!panel) return;
-    lv_anim_delete(panel, reveal_anim_cb);
-    reveal_anim_cb(panel, 0);
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, panel);
-    lv_anim_set_values(&a, 0, LV_OPA_COVER);
-    lv_anim_set_duration(&a, ms);
-    lv_anim_set_delay(&a, delay_ms);
-    lv_anim_set_path_cb(&a, uk_anim_path_damped);
-    lv_anim_set_exec_cb(&a, reveal_anim_cb);
-    lv_anim_start(&a);
 }
 
 void uk_anim_reveal_settle(lv_obj_t *panel)
