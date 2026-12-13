@@ -8,4 +8,4 @@ status: accepted
 
 插值取自 CountUp.js 的线性模式。P4 的常规过渡最多 480 ms，按显示帧呈现中间读数；仅在变化不到一个半末位刻度时用最多 80 ms 交接字形。原先的 96 ms 检查点会跳过本可显示的中间读数。首次有效值、缺失、不同物理量及精简动效直接显示目标；可换算的速率单位按 [ADR-0015](0015-sliding-readouts.md) 过渡。这里的时长按 P4 的刷新与字形可读性选定。参考 [CountUp.js 实现](https://github.com/inorganik/countUp.js/blob/a47732056085af3e0e81374db71e088dddf17362/src/countUp.ts) 与 [UniFi 及开源资料](../ui-unifi-readout-references.md)。
 
-CPU 和主网口的显示时钟按 [ADR-0016](0016-linear-live-telemetry.md) 执行。上行、下行与双向合计各自按当前读数选单位，读数按显示精度四舍五入到 1024 时升档；低于该档门槛的 90% 时降档。图表量程与峰值使用原始历史。该规则适用于总览和网络页的主读数。
+总览和网络页的实时主读数字形见 [ADR-0018](0018-live-digit-roll.md)。CPU 和主网口的显示时钟按 [ADR-0016](0016-linear-live-telemetry.md) 执行。上行、下行与双向合计各自按当前读数选单位，读数按显示精度四舍五入到 1024 时升档；低于该档门槛的 90% 时降档。图表量程与峰值使用原始历史。该规则适用于总览和网络页的主读数。

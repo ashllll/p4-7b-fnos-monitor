@@ -98,13 +98,18 @@ void uk_number_set_text(lv_obj_t *label, const char *text, bool animate);
 /* Present value and unit together, including on a closed presentation beat. */
 void uk_number_set_reading(lv_obj_t *value, lv_obj_t *unit, const char *text,
                            const char *unit_text, bool animate);
+/* Live readings already have a display clock. Roll the digits without counting twice. */
+void uk_number_set_live(lv_obj_t *value, lv_obj_t *unit, const char *text,
+                        const char *unit_text, bool live);
 void uk_number_settle(lv_obj_t *label);
 void uk_number_motion_enable(bool enabled);
 /* Open at most one synchronized numeric/meter batch per configured cadence. */
 void uk_number_refresh_begin(void);
+bool uk_number_live_sample(uint32_t now);
 bool uk_number_presentation_open(void);
 /* Native bar/arc values use UK_METER_SCALE ticks per displayed unit. */
 void uk_meter_set(lv_obj_t *obj, int32_t value, bool animate);
+void uk_meter_set_live(lv_obj_t *obj, int32_t value, bool live);
 void uk_meter_settle(lv_obj_t *obj);
 void uk_meter_motion_enable(bool enabled);
 int32_t uk_anim_path_damped(const lv_anim_t *a);
@@ -141,7 +146,7 @@ uk_row_t *uk_row_create(lv_obj_t *parent, bool with_led, bool with_bar);
 /* 填一行；pct < 0 表示不画条；led_hex = 0 表示点用 UK_OFF。
    animate=false 立即发布全部读数并停止动效；true 仍遵守身份/单位与呈现门规则。 */
 void uk_row_set(uk_row_t *r, const char *l1, const char *l2,
-                const char *val, const char *unit, int32_t pct, uint32_t led_hex, bool animate);
+                const char *val, const char *unit, float pct, uint32_t led_hex, bool animate);
 
 /* ── 自适应池（核心） ─────────────────────────────────────────────── */
 /* 池：横向 flex 换行；条目是池的直接子对象。

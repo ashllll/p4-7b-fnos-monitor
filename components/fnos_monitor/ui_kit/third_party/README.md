@@ -26,3 +26,11 @@ match the upstream implementation. Cubic evaluation is standard Bernstein
 evaluation. No JavaScript runtime is required on the device. An independent
 upstream differential covered 102 paths / 1308 cubics; maximum float-coordinate
 error was 0.000960. Rendering is a separate LVGL native polyline adapter.
+
+# LUMEN motion primitives
+
+The files in `lumen/` are the unmodified animation core and its required
+headers and lookup table from the XIAO ESP32-S3 LUMEN component,
+[revision d89f3036](https://github.com/Xulijun180/LUMEN/tree/d89f3036bf45f0130d521c443d49cbbc04fa4b47).
+These sources retain their own [AGPL-3.0 license](lumen/LICENSE.upstream).
+Both the device and the host preview build the same spring and curve code.

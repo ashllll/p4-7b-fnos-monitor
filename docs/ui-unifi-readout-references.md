@@ -16,4 +16,4 @@ P4 在现有 LVGL 控件里实现线性计数，使用等宽数字和固定基�
 
 ## Motion 的数字示例
 
-AnimateNumber 使用布局动画，可以分别控制字形的位置、透明度和布局。P4 对持续采集的 CPU 和网速按最近五秒计算滑动均值，每个新均值从当前读数按时间线性补间，每帧先算数值再格式化字形。组件来自 Motion+；P4 的实现使用本地 LVGL 显示线程。[官方数字示例](https://motion.dev/docs/react-animate-number) · [P4 的显示时序](adr/0016-linear-live-telemetry.md)
+AnimateNumber 使用布局动画，可以分别控制字形的位置、透明度和布局。P4 对 CPU 和网速分别计算一秒和五秒的滑动均值，从连续轨迹中每秒取一次目标，按发生变化的位滚动。组件来自 Motion+；P4 的实现使用本地 LVGL 显示线程。[官方数字示例](https://motion.dev/docs/react-animate-number) · [P4 的显示时序](adr/0016-linear-live-telemetry.md)

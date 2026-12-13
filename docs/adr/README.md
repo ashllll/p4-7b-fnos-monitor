@@ -22,9 +22,13 @@ ADR-0001～0007 记录现有原生固件的选择与后续演进；ADR-0008 起�
 | [0012](0012-numeric-roll.md) | 单项读数线性插值，字形呈现由 0014 定义 |
 | [0013](0013-telemetry-readout-window.md) | CPU 与主网口的采样见 0015，呈现见 0016 |
 | [0014](0014-telemetry-linear-counter.md) | 同单位读数在固定基线上匀速计数，上下行独立选择单位 |
-| [0015](0015-sliding-readouts.md) | 五秒时间加权均值与网速单位（KB 档取整由 0017 修订） |
-| [0016](0016-linear-live-telemetry.md) | CPU 与主网口按样本更新滑动均值，逐帧线性过渡（上行限速由 0017 修订） |
+| [0015](0015-sliding-readouts.md) | CPU 一秒、网速五秒时间加权均值与网速单位（KB 档取整由 0017 修订） |
+| [0016](0016-linear-live-telemetry.md) | CPU 与主网口按样本更新滑动均值，逐帧推进轨迹，按 0021 取值 |
 | [0017](0017-tx-slew-and-integer-kb.md) | 上行纳入十进限速，速率读数 KB 档取整 |
+| [0018](0018-live-digit-roll.md) | 总览与网络页的实时主读数按位向上滚动 |
+| [0019](0019-screen-motion.md) | S3 开机、状态与 P4 六页导航、面板和仪表动效 |
+| [0020](0020-live-instruments.md) | 持续采样时的仪表、曲线与端点反馈 |
+| [0021](0021-s3-cadence.md) | S3 每秒取值、滚动与停留时间及仪表响应 |
 
 michka 的 [PRD、架构、迁移与验收文档](../michka/README.md) 是新路线的维护入口；它们不改变当前固件已验证范围。
 

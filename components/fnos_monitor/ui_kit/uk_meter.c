@@ -1,15 +1,25 @@
 #include "uk.h"
+#include "third_party/lumen/lm_anim.h"
 #include "uk_spring.h"
 #include "src/widgets/bar/lv_bar_private.h"
+
+typedef struct {
+    lv_obj_t *obj;
+    lm_spring_t spring;
+    uint32_t started, integrated;
+    bool arc, active, sync_next;
+} meter_t;
+static bool motion_enabled = true;
+enum { METER_FRAME_MS = 40 };
 
 /* Draw on LVGL's actual indicator geometry, including padding and animation.
    No child object or independent position can drift away from the bar. */
 static void meter_cursor_draw(lv_event_t *e)
 {
     lv_obj_t *obj = lv_event_get_current_target(e);
-    const lv_bar_t *bar = (const lv_bar_t *)obj;
     lv_area_t track;
     lv_obj_get_content_coords(obj, &track);
+    const lv_bar_t *bar = (const lv_bar_t *)obj;
     lv_area_t cursor = bar->indic_area;
     bool horizontal = lv_area_get_width(&track) >= lv_area_get_height(&track);
     int32_t span = horizontal ? lv_area_get_width(&track) : lv_area_get_height(&track);
@@ -44,20 +54,11 @@ static void meter_cursor_draw(lv_event_t *e)
 
 static void meter_cursor_attach(lv_obj_t *obj)
 {
-    if (!lv_obj_check_type(obj, &lv_bar_class)) return;
     for (uint32_t i = 0; i < lv_obj_get_event_count(obj); i++)
         if (lv_event_dsc_get_cb(lv_obj_get_event_dsc(obj, i)) == meter_cursor_draw) return;
     lv_obj_add_event_cb(obj, meter_cursor_draw, LV_EVENT_DRAW_MAIN_END, NULL);
 }
 
-typedef struct {
-    lv_obj_t *obj;
-    float value, velocity, from, from_velocity;
-    int32_t target;
-    uint32_t started;
-    bool arc, active, sync_next;
-} meter_t;
-static bool motion_enabled = true;
 static void meter_step(void *var, int32_t elapsed);
 
 static void meter_write(meter_t *m, int32_t value)
@@ -69,9 +70,8 @@ static void meter_snap(meter_t *m)
 {
     lv_anim_delete(m, meter_step);
     m->active = false;
-    m->value = m->target;
-    m->velocity = 0;
-    meter_write(m, m->target);
+    lm_spring_snap(&m->spring, m->spring.target);
+    meter_write(m, m->spring.target);
 }
 static void meter_event(lv_event_t *e)
 {
@@ -91,17 +91,15 @@ static meter_t *meter_find(lv_obj_t *obj)
 }
 static void meter_sample(meter_t *m, uint32_t elapsed)
 {
-    m->value = uk_spring_value(m->from, m->from_velocity, m->target,
-                               uk_spring_response(elapsed, UK_NUMBER_MS), &m->velocity);
-    const int32_t lo = m->arc ? lv_arc_get_min_value(m->obj) : lv_bar_get_min_value(m->obj);
-    const int32_t hi = m->arc ? lv_arc_get_max_value(m->obj) : lv_bar_get_max_value(m->obj);
-    /* Physical inertia may briefly continue after a reversal, but never beyond
-       the instrument's legal range. No interpolation modifies source data. */
-    if (m->value < lo || m->value > hi) {
-        m->value = LV_CLAMP(lo, m->value, hi);
-        m->velocity = 0;
-    }
-    meter_write(m, (int32_t)lroundf(m->value));
+    /* The S3 updates before drawing. Repaint only complete OLED frames. */
+    elapsed = LV_MIN(elapsed, 2 * UK_NUMBER_MS);
+    if (m->integrated > elapsed) return;
+    do {
+        lm_spring_update(&m->spring, METER_FRAME_MS / 1000.f);
+        m->integrated += METER_FRAME_MS;
+    } while (m->integrated <= elapsed && !lm_spring_rest(&m->spring));
+    /* LVGL clamps the displayed value. Keep the spring's overshoot intact. */
+    meter_write(m, (int32_t)lroundf(m->spring.value));
 }
 static void meter_step(void *var, int32_t elapsed)
 {
@@ -112,10 +110,7 @@ static void meter_step(void *var, int32_t elapsed)
         return;
     }
     meter_sample(m, (uint32_t)elapsed);
-    /* Keep the tiny tail until sub-tick position AND speed are at rest.
-       The 2x response deadline is a bounded emergency finish, not a queue. */
-    if ((int32_t)lroundf(m->value)==m->target &&
-        fabsf(m->value-m->target)<.5f && fabsf(m->velocity)<.05f) meter_snap(m);
+    if (lm_spring_rest(&m->spring)) meter_snap(m);
 }
 void uk_meter_motion_enable(bool enabled) { motion_enabled = enabled; }
 void uk_meter_settle(lv_obj_t *obj)
@@ -126,8 +121,8 @@ void uk_meter_settle(lv_obj_t *obj)
 void uk_meter_set(lv_obj_t *obj, int32_t value, bool animate)
 {
     if (!obj) return;
-    meter_cursor_attach(obj);
     const bool arc = lv_obj_check_type(obj, &lv_arc_class);
+    if (!arc) meter_cursor_attach(obj);
     const int32_t lo = arc ? lv_arc_get_min_value(obj) : lv_bar_get_min_value(obj);
     const int32_t hi = arc ? lv_arc_get_max_value(obj) : lv_bar_get_max_value(obj);
     value = LV_CLAMP(lo, value, hi);
@@ -137,7 +132,8 @@ void uk_meter_set(lv_obj_t *obj, int32_t value, bool animate)
     if (!m && enabled) {
         m = uk_alloc(sizeof *m);
         if (m) {
-            *m = (meter_t){.obj=obj, .value=value, .target=value, .arc=arc};
+            *m = (meter_t){.obj=obj, .arc=arc};
+            lm_spring_init(&m->spring, LM_MOTION_VU_ATTACK, value, .05f);
             if (!lv_obj_add_event_cb(obj, meter_event, LV_EVENT_DELETE, m)) { lv_free(m); m=NULL; }
             /* First valid/visible reading is immediate; don't sweep from fake zero. */
             if (m) { meter_snap(m); return; }
@@ -148,18 +144,24 @@ void uk_meter_set(lv_obj_t *obj, int32_t value, bool animate)
         else lv_bar_set_value(obj, value, LV_ANIM_OFF);
         return;
     }
-    if (!enabled) { m->sync_next=true; m->target=value; meter_snap(m); return; }
-    if (m->target == value) { m->sync_next=false; return; }
+    if (!enabled) { m->sync_next=true; m->spring.target=value; meter_snap(m); return; }
+    if (m->spring.target == value) { m->sync_next=false; return; }
     /* Keep the gauge and its number on one beat; closed batches keep moving
        toward the last presented target, never replay skipped source samples. */
     if (!m->sync_next && !uk_number_presentation_open()) return;
     m->sync_next=false;
     if (m->active) meter_sample(m, lv_tick_elaps(m->started));
     lv_anim_delete(m, meter_step);
-    m->from=m->value; m->from_velocity=m->velocity;
-    m->target=value; m->started=lv_tick_get(); m->active=true;
+    lm_spring_motion(&m->spring, value > m->spring.value ? LM_MOTION_VU_ATTACK : LM_MOTION_VU_RELEASE);
+    lm_spring_set(&m->spring, value);
+    m->integrated = 0;
+    m->started = lv_tick_get();
+    m->active = true;
+    meter_sample(m, 0);
+    if (lm_spring_rest(&m->spring)) { m->active = false; return; }
     lv_anim_t a; lv_anim_init(&a);
     lv_anim_set_var(&a, m);
+    lv_anim_set_early_apply(&a, false);
     lv_anim_set_values(&a, 0, 2*UK_NUMBER_MS);
     lv_anim_set_duration(&a, 2*UK_NUMBER_MS);
     lv_anim_set_exec_cb(&a, meter_step);
@@ -233,13 +235,31 @@ void uk_meter_selfcheck(lv_obj_t *parent)
     }
     assert(m && !m->active);
     uk_meter_set(bar,8000,true); assert(m->active);
+    meter_sample(m, 16);
+    if (UK_NUMBER_MS >= 80) {
+        assert(fabsf(m->spring.value / 8000.f - 1.021920f) < .001f);
+        meter_sample(m, 40);
+        assert(fabsf(m->spring.value / 8000.f - 1.085736f) < .001f);
+    }
     meter_sample(m,UK_NUMBER_MS/3); m->started=lv_tick_get()-UK_NUMBER_MS/3;
-    float position=m->value, velocity=m->velocity;
+    lm_spring_t reversal = m->spring;
+    lm_spring_motion(&reversal, LM_MOTION_VU_RELEASE);
+    lm_spring_set(&reversal, 2000);
+    lm_spring_update(&reversal, .04f);
     uk_meter_set(bar,2000,true);
-    assert(fabsf(m->value-position)<.001f && fabsf(m->velocity-velocity)<.001f);
+    assert(m->spring.value == reversal.value && m->spring.vel == reversal.vel);
     uint32_t began=m->started;
     uk_meter_set(bar,2000,true); assert(m->started==began);
     uk_meter_settle(bar); assert(lv_bar_get_value(bar)==2000 && !m->active);
+    if (UK_NUMBER_MS >= 80) {
+        /* A release from rest is distinct from the moving reversal above. */
+        uk_meter_set(bar,8000,true);
+        uk_meter_settle(bar);
+        uk_meter_set(bar,2000,true);
+        meter_sample(m,40);
+        assert(fabsf((m->spring.value-2000.f)/6000.f - .663243f) < .001f);
+        uk_meter_settle(bar);
+    }
     uk_meter_set(bar,9000,true); lv_obj_add_flag(bar,LV_OBJ_FLAG_HIDDEN);
     meter_step(m,10); assert(!m->active && lv_bar_get_value(bar)==9000);
     lv_obj_remove_flag(bar,LV_OBJ_FLAG_HIDDEN);
@@ -261,7 +281,15 @@ void uk_meter_selfcheck(lv_obj_t *parent)
     assert(uk_test_alloc_was_triggered() && !meter_find(arc) && lv_arc_get_value(arc)==3700);
     uk_test_alloc_fail_after(-1); uk_alloc_reset();
     uk_meter_set(arc,3700,true); assert(meter_find(arc));
-    uk_meter_set(arc,100000,true); uk_meter_settle(arc);
+    uk_meter_set(arc,7800,true);
+    meter_t *ring = meter_find(arc);
+    assert(lv_arc_get_value(arc) == 7890);
+    meter_sample(ring, 39); assert(lv_arc_get_value(arc) == 7890);
+    meter_sample(ring, 40); assert(lv_arc_get_value(arc) == 8152);
+    uk_meter_settle(arc);
+    uk_meter_set(arc,100000,true);
+    assert(lv_arc_get_value(arc) == 100*UK_METER_SCALE && ring->spring.value > 100*UK_METER_SCALE);
+    uk_meter_settle(arc);
     assert(lv_arc_get_value(arc)==100*UK_METER_SCALE);
     uk_meter_set(arc,1700,false); assert(lv_arc_get_value(arc)==1700);
     lv_obj_delete(arc);

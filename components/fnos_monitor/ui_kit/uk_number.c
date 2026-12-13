@@ -1,5 +1,6 @@
 /* Numeric transitions inherit lv_label: native text/layout/audits stay authoritative. */
 #include "uk.h"
+#include "third_party/lumen/lm_anim.h"
 #include "src/widgets/label/lv_label_private.h"
 #include "src/core/lv_obj_class_private.h"
 #include "src/misc/lv_text_private.h"
@@ -19,21 +20,24 @@ typedef struct glyph_layer {
 } glyph_layer_t;
 /* Negative precision denotes the compact scientific notation used by rate labels. */
 typedef struct { double value; int8_t precision; uint8_t suffix_at; } decimal_t;
-enum { COUNT_DURATION_MS=480 };
+enum { COUNT_DURATION_MS=480, ROLL_MS=320, ROLL_FRAME_MS=40, ROLL_FIRST_MS=50, LIVE_SAMPLE_MS=1000, ROLL_STAGGER_MS=30, ROLL_COLUMNS=8 };
 typedef struct {
     lv_label_t label;
     glyph_layer_t *layers;
     const lv_font_t *font;
     uint32_t started, span, duration;
     int32_t reserve_width;
-    decimal_t origin, endpoint, painted;
+    union {
+        struct { decimal_t origin, endpoint, painted; };
+        struct { uint32_t roll_start[ROLL_COLUMNS]; char outgoing[ROLL_COLUMNS], incoming[ROLL_COLUMNS+1]; };
+    };
     uint32_t count_ms;
-    bool active, sync_next, single_step;
+    bool active, sync_next, single_step, rolling;
 } number_label_t;
 static bool motion_enabled = true;
 /* 展示节拍：整屏读数在同一拍落地，所以状态是全局的一份。收成一个结构，
    自检换绑自己的一份（beat_test_begin），不再逐字段 save/restore 生产状态。 */
-typedef struct { bool enabled, open, started; uint32_t at; } number_beat_t;
+typedef struct { bool enabled, open, started, sample, sampled; uint32_t at, sample_at; } number_beat_t;
 static number_beat_t live_beat = { .enabled = true, .open = true };
 static number_beat_t *beat = &live_beat;
 #ifdef FNOS_UI_TESTING
@@ -116,6 +120,7 @@ static void clear_layers(lv_obj_t *obj)
         lv_free(n->layers); n->layers=next;
     }
     n->active=false;
+    n->rolling=false;
     if (n->reserve_width) {
         n->reserve_width=0;
         lv_obj_refresh_self_size(obj);
@@ -131,6 +136,21 @@ void uk_number_motion_enable(bool enabled)
     motion_enabled=enabled;
     uk_meter_motion_enable(enabled);
 }
+bool uk_number_live_sample(uint32_t now)
+{
+    beat->sample = !beat->sampled || now - beat->sample_at >= LIVE_SAMPLE_MS;
+    if (beat->sample) {
+        beat->sampled = true;
+        beat->sample_at = now;
+    }
+    return beat->sample;
+}
+void uk_meter_set_live(lv_obj_t *obj, int32_t value, bool live)
+{
+    if (live && motion_enabled && UK_NUMBER_MS && !UK_NUMBER_REDUCED && !uk_motion_reduced() &&
+        beat->sampled && !beat->sample && obj && lv_obj_is_visible(obj)) return;
+    uk_meter_set(obj, value, live);
+}
 void uk_number_refresh_begin(void)
 {
 #if UK_NUMBER_PRESENT_MS == 0
@@ -141,7 +161,7 @@ void uk_number_refresh_begin(void)
         return;
     }
     uint32_t now=lv_tick_get();
-    beat->open=!beat->started || lv_tick_elaps(beat->at)>=UK_NUMBER_PRESENT_MS;
+    beat->open=beat->sample || !beat->started || lv_tick_elaps(beat->at)>=UK_NUMBER_PRESENT_MS;
     if (beat->open) {
         beat->started=true;
         beat->at=now;
@@ -280,10 +300,15 @@ static void number_step(void *obj, int32_t elapsed)
     number_label_t *n=obj;
     if (!n->layers) {
         uint32_t age=lv_tick_elaps(n->started);
+        if (n->rolling && strlen(lv_label_get_text(obj)) != strlen(n->incoming)) {
+            clear_layers(obj);
+            return;
+        }
         if (age>=n->span || (uint32_t)elapsed>=n->span) {
             clear_layers(obj);
             return;
         }
+        if (n->rolling) age -= age % ROLL_FRAME_MS;
         if (n->count_ms == age) return;
         n->count_ms = age;
         lv_obj_invalidate(obj);
@@ -359,6 +384,7 @@ static void set_number_text(lv_obj_t *obj, const char *text, bool animate, doubl
         return;
     }
     number_label_t *n=(number_label_t *)obj;
+    if (n->rolling) clear_layers(obj);
     const char *old=lv_label_get_text(obj);
     const lv_font_t *font=lv_obj_get_style_text_font(obj,0);
     bool enabled=animate && motion_enabled && !UK_NUMBER_REDUCED && !uk_motion_reduced() && NUMBER_TRANSITION_MS>0 &&
@@ -553,6 +579,51 @@ void uk_number_set_reading(lv_obj_t *value, lv_obj_t *unit, const char *text,
     uk_number_set_text(unit,unit_text,false);
 }
 
+void uk_number_set_live(lv_obj_t *value, lv_obj_t *unit, const char *text,
+                        const char *unit_text, bool live)
+{
+    if (!value) return;
+    if (!text) text = "";
+    if (!unit_text) unit_text = "";
+    number_label_t *n = (number_label_t *)value;
+    const char *old = lv_label_get_text(value);
+    const lv_font_t *font = lv_obj_get_style_text_font(value, 0);
+    size_t len = strlen(text);
+    if (!live || !motion_enabled || !UK_NUMBER_MS || !UK_NUMBER_TRAVEL_PCT ||
+        UK_NUMBER_REDUCED || uk_motion_reduced() || lv_obj_get_class(value) != &number_class ||
+        (n->active && (!n->rolling || n->font != font)) || !lv_obj_is_visible(value) ||
+        (unit && strcmp(lv_label_get_text(unit), unit_text)) || len > ROLL_COLUMNS ||
+        strlen(old) != len || strspn(text, "0123456789.%") != len ||
+        strcspn(old, ".") != strcspn(text, ".") || !same_numeric_structure(old, text)) {
+        if (unit) uk_number_set_reading(value, unit, text, unit_text, false);
+        else uk_number_set_text(value, text, false);
+        return;
+    }
+    if (!strcmp(old, text)) return;
+    if (beat->sampled && !beat->sample) return;
+    n->font = font;
+    uint32_t now = lv_tick_get();
+    /* The S3 task updates before painting, with a 50 ms cap after idle. */
+    uint32_t delay = 0, span = 0;
+    memset(n->outgoing, 0, sizeof n->outgoing);
+    for (size_t i = len; i-- > 0; ) {
+        if (old[i] != text[i]) {
+            n->outgoing[i] = old[i];
+            n->roll_start[i] = now - ROLL_FIRST_MS + delay;
+            span = ROLL_MS - ROLL_FIRST_MS + delay;
+            delay += ROLL_STAGGER_MS;
+        }
+    }
+    memcpy(n->incoming, text, len+1);
+    lv_label_set_text(value, text);
+    if (!span) { clear_layers(value); return; }
+    n->started = now;
+    n->count_ms = 0;
+    n->span = (span + ROLL_FRAME_MS - 1) / ROLL_FRAME_MS * ROLL_FRAME_MS;
+    n->active = n->rolling = true;
+    start_number_animation(value, n);
+}
+
 static int32_t digit_origin(const lv_draw_label_dsc_t *label, const lv_area_t *content, const char *text)
 {
     lv_point_t size;
@@ -560,6 +631,35 @@ static int32_t digit_origin(const lv_draw_label_dsc_t *label, const lv_area_t *c
     int32_t space = lv_area_get_width(content) - size.x;
     return content->x1 + (label->align == LV_TEXT_ALIGN_RIGHT ? space :
                          label->align == LV_TEXT_ALIGN_CENTER ? space / 2 : 0);
+}
+
+/* Quantize on the OLED's 11-row travel before scaling to the actual ink height. */
+static int32_t live_digit_shift(int32_t ms, int32_t height)
+{
+    float progress = lm_curve(LM_CURVE_OVERSHOOT, (float)ms / ROLL_MS);
+    int32_t rows = lroundf(11 * progress);
+    return (rows * height + 3) / 7;
+}
+
+static void draw_live_digits(lv_layer_t *layer, lv_draw_label_dsc_t d, const lv_area_t *content,
+                             const number_label_t *n, const char *text, int32_t height)
+{
+    int32_t x = digit_origin(&d, content, text);
+    int32_t step = (11 * height + 3) / 7;
+    d.align = LV_TEXT_ALIGN_LEFT;
+    for (size_t i = 0; text[i]; i++) {
+        lv_point_t pos = {x, content->y1};
+        if (n->outgoing[i]) {
+            int32_t ms = (int32_t)(n->started + n->count_ms - n->roll_start[i]);
+            if (ms < ROLL_MS) {
+                pos.y -= live_digit_shift(ms, height);
+                lv_draw_character(layer, &d, &pos, n->outgoing[i]);
+                pos.y += step;
+            }
+        }
+        lv_draw_character(layer, &d, &pos, text[i]);
+        x += lv_font_get_glyph_width(d.font, text[i], text[i+1]) + d.letter_space;
+    }
 }
 
 /* Both strings keep their native positions. A glyph shared at the same position is painted once. */
@@ -596,10 +696,30 @@ static void number_draw(lv_event_t *e)
     lv_layer_t *layer=lv_event_get_layer(e);
     lv_area_t content; lv_obj_get_content_coords(obj,&content);
     lv_area_t saved=layer->_clip_area, clip;
-    if (!lv_area_intersect(&clip,&saved,&content)) return;
+    lv_area_t window = content;
+    int32_t height = 0;
+    if (n->rolling) {
+        lv_font_glyph_dsc_t zero = {0};
+        int32_t line = lv_font_get_line_height(n->font);
+        height = line * 7 / 9;
+        if (lv_font_get_glyph_dsc(n->font, &zero, '0', 0)) {
+            height = zero.box_h;
+            /* S3 clips one row above and below the seven ink rows. */
+            int32_t top = content.y1 + line - n->font->base_line - zero.ofs_y - height;
+            window.y1 = top - (height + 3) / 7;
+            window.y2 = top + height - 1 + (height + 3) / 7;
+            lv_font_glyph_release_draw_data(&zero);
+        }
+    }
+    if (!lv_area_intersect(&clip,&saved,&window)) return;
     layer->_clip_area=clip;
     lv_draw_label_dsc_t label; lv_draw_label_dsc_init(&label);
     lv_obj_init_draw_label_dsc(obj,0,&label);
+    if (n->rolling) {
+        draw_live_digits(layer, label, &content, n, n->incoming, height);
+        layer->_clip_area=saved;
+        return;
+    }
     if (!n->layers) {
         const char *suffix = lv_label_get_text(obj) + n->endpoint.suffix_at;
         if (n->single_step) {
@@ -657,7 +777,8 @@ static void number_event(const lv_obj_class_t *cls, lv_event_t *e)
     lv_obj_t *obj=lv_event_get_current_target(e);
     number_label_t *n=(number_label_t *)obj;
     if (lv_event_get_code(e)==LV_EVENT_DRAW_MAIN && n->active) {
-        if (n->font==lv_obj_get_style_text_font(obj,0)) {
+        if (n->font==lv_obj_get_style_text_font(obj,0) &&
+            (!n->rolling || strlen(lv_label_get_text(obj)) <= ROLL_COLUMNS)) {
             /* Keep the native object background/border; replace only label text. */
             if (lv_obj_event_base(&lv_label_class,e)!=LV_RESULT_OK) return;
             number_draw(e); return;
@@ -989,6 +1110,48 @@ void uk_number_selfcheck(lv_obj_t *parent)
         assert(qn->active && qn2->active);
         lv_obj_t *unit=lv_label_create(parent);
         assert(unit);
+        if (UK_NUMBER_TRAVEL_PCT) {
+            /* S3 OLED: 7 ink rows, 11 rows of travel, one row of overshoot. */
+            static const int8_t frames[][9] = {
+                {6,9,11,12,12,11,11,11,11},
+                {3,7,10,11,12,12,11,11,11},
+                {0,4,8,10,11,12,12,11,11},
+            };
+            for (int rank = 0; rank < 3; rank++)
+                for (int frame = 0; frame < 9; frame++) {
+                    int ms = ROLL_FIRST_MS + frame * ROLL_FRAME_MS - rank * ROLL_STAGGER_MS;
+                    int px = live_digit_shift(ms, 25);
+                    assert(px == (frames[rank][frame] * 25 + 3) / 7);
+                }
+            uk_number_set_live(q, unit, "19.9", "%", false);
+            assert(uk_number_live_sample(UINT32_MAX - 500));
+            uk_number_set_live(q, unit, "20.0", "%", true);
+            assert(qn->rolling && qn->span == 360 && !qn->outgoing[2]);
+            assert(qn->roll_start[0] - qn->roll_start[1] == 30);
+            assert(qn->roll_start[1] - qn->roll_start[3] == 30);
+            uint32_t first = qn->roll_start[3];
+            assert(qn->started - first == 50);
+            uk_number_set_live(q, unit, "20.0", "%", true);
+            for (uint32_t ms = 83; ms < 1000; ms += 83) {
+                assert(!uk_number_live_sample(UINT32_MAX - 500 + ms));
+                uk_number_set_live(q, unit, "20.1", "%", true);
+                assert(!strcmp(lv_label_get_text(q), "20.0"));
+                assert(qn->roll_start[3] == first && qn->outgoing[3] == '9');
+            }
+            number_step(q, 360);
+            assert(!qn->active && !uk_number_live_sample(498));
+            uk_number_set_live(q, unit, "20.2", "%", true);
+            assert(!strcmp(lv_label_get_text(q), "20.0"));
+            assert(uk_number_live_sample(499));
+            uk_number_set_live(q, unit, "20.7", "%", true);
+            assert(qn->rolling && qn->outgoing[3] == '0' && !strcmp(qn->incoming, "20.7"));
+            uk_number_set_live(q, unit, "9.9", "%", true);
+            assert(!qn->active && !strcmp(lv_label_get_text(q), "9.9"));
+            uk_number_set_live(q, unit, "9.8", "%", true);
+            assert(qn->rolling);
+            uk_number_set_live(q, unit, "9.7", "MB/s", true);
+            assert(!qn->active && !strcmp(lv_label_get_text(unit), "MB/s"));
+        }
         uk_number_set_reading(q,unit,"950.0","KB/s",false);
         test_beat.open=false;
         uk_number_set_reading(q,unit,"1.10","MB/s",true);

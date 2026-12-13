@@ -7,6 +7,15 @@ static void overlay_wait(unsigned ms)
     }
 }
 
+static void overlay_tap(lv_indev_t *pointer, int32_t x, int32_t y)
+{
+    s_touch_point = (lv_point_t){x, y};
+    s_touch_down = true; lv_indev_read(pointer);
+    vtick_advance(1);
+    s_touch_down = false; lv_indev_read(pointer);
+    lv_obj_update_layout(lv_screen_active());
+}
+
 /* Preserve the event's first frame: the ordinary click helper intentionally
    waits 500ms and would hide an instantaneous overlay behind a settled frame. */
 static void overlay_pointer(lv_indev_t *pointer, lv_obj_t *object)
@@ -16,11 +25,7 @@ static void overlay_pointer(lv_indev_t *pointer, lv_obj_t *object)
     lv_obj_update_layout(lv_screen_active());
     lv_area_t area;
     assert(visible_click_area(object, &area));
-    s_touch_point = (lv_point_t){(area.x1 + area.x2) / 2, (area.y1 + area.y2) / 2};
-    s_touch_down = true; lv_indev_read(pointer);
-    vtick_advance(1);
-    s_touch_down = false; lv_indev_read(pointer);
-    lv_obj_update_layout(lv_screen_active());
+    overlay_tap(pointer, (area.x1 + area.x2) / 2, (area.y1 + area.y2) / 2);
 }
 
 static void overlay_text(lv_indev_t *pointer, const char *text)
@@ -28,6 +33,52 @@ static void overlay_text(lv_indev_t *pointer, const char *text)
     lv_obj_t *label = visible_text_clickable(lv_screen_active(), text);
     assert(label);
     overlay_pointer(pointer, lv_obj_get_parent(label));
+}
+
+/* Drive the row callback directly when the closing mask owns pointer input. */
+static void overlay_reopen(const char *text)
+{
+    lv_obj_t *target = visible_text(lv_screen_active(), text);
+    assert(target);
+    do { target = lv_obj_get_parent(target); }
+    while (target && lv_obj_get_event_count(target) == 0);
+    assert(target && !lv_obj_has_flag(target, LV_OBJ_FLAG_HIDDEN));
+    lv_obj_send_event(target, LV_EVENT_CLICKED, NULL);
+    lv_obj_update_layout(lv_screen_active());
+}
+
+static void overlay_assert_travel(lv_obj_t *card, int32_t entry_x)
+{
+    int32_t x = lv_obj_get_style_translate_x(card, 0);
+    assert(lv_obj_get_style_translate_y(card, 0) == 0 &&
+           "the detail drawer must move horizontally only");
+    assert(x >= 0 && x <= entry_x && "drawer x must stay between rest and its entry endpoint");
+}
+
+static void overlay_reverse_once(lv_indev_t *pointer, lv_obj_t *card, lv_obj_t *detail,
+                                 int32_t tap_x, int32_t tap_y, int32_t entry_x, const char *mnt)
+{
+    int32_t x = lv_obj_get_style_translate_x(card, 0);
+    lv_opa_t scrim = lv_obj_get_style_bg_opa(detail, 0);
+    overlay_reopen(mnt);
+    assert(visible_text(detail, mnt));
+    assert(lv_obj_get_style_translate_x(card, 0) == x &&
+           lv_obj_get_style_bg_opa(detail, 0) == scrim &&
+           "reopen must continue from the displayed frame");
+    overlay_wait(48);
+    int32_t in_x = lv_obj_get_style_translate_x(card, 0);
+    lv_opa_t in_scrim = lv_obj_get_style_bg_opa(detail, 0);
+    assert(in_x < x && in_scrim > scrim && "reopen must reverse toward the rest position");
+    overlay_assert_travel(card, entry_x);
+    overlay_tap(pointer, tap_x, tap_y);
+    assert(lv_obj_get_style_translate_x(card, 0) == in_x &&
+           lv_obj_get_style_bg_opa(detail, 0) == in_scrim &&
+           "dismiss must continue from the displayed frame");
+    overlay_wait(48);
+    assert(lv_obj_get_style_translate_x(card, 0) > in_x &&
+           lv_obj_get_style_bg_opa(detail, 0) < in_scrim &&
+           "dismiss must slide out and thin the scrim");
+    overlay_assert_travel(card, entry_x);
 }
 
 static lv_obj_t *overlay_surface(const char *heading, bool detail)
@@ -69,23 +120,36 @@ static void overlay_frame(const char *name, bool terminal)
         (unsigned)(vtick_get() - s_overlay_started), fnos_ui_page(), name);
 }
 
+static lv_opa_t overlay_progress(lv_obj_t *surface, lv_obj_t *panel)
+{
+    if (surface == panel) {
+        assert(lv_obj_get_style_opa(panel, 0) == LV_OPA_COVER);
+        int32_t dy = lv_obj_get_style_translate_y(panel, 0);
+        return LV_OPA_COVER - dy * LV_OPA_COVER / s_scr_h;
+    }
+    assert(lv_obj_get_style_opa(surface, 0) == LV_OPA_COVER);
+    assert(lv_obj_get_style_opa(panel, 0) == LV_OPA_COVER);
+    assert(lv_obj_get_style_bg_opa(panel, 0) == LV_OPA_COVER);
+    return lv_obj_get_style_bg_opa(surface, 0);
+}
+
 static void overlay_assert_opening(lv_obj_t *surface, const char *name)
 {
+    bool detail = !strcmp(name, "detail");
+    lv_obj_t *panel = detail ? lv_obj_get_child(surface, 0) : surface;
     assert(!lv_obj_has_flag(surface, LV_OBJ_FLAG_HIDDEN));
-    assert(lv_obj_get_style_opa(surface, 0) < LV_OPA_COVER &&
-           "opening must start with a real fade, not an instantaneous show");
+    lv_opa_t max_alpha = detail ? LV_OPA_80 : LV_OPA_COVER;
+    assert(overlay_progress(surface, panel) == LV_OPA_TRANSP);
     char frame[80]; snprintf(frame, sizeof frame, "overlay-%s-open", name);
     overlay_frame(frame, false);
     overlay_wait(48);
-    lv_opa_t alpha = lv_obj_get_style_opa(surface, 0);
-    assert(alpha > LV_OPA_TRANSP && alpha < LV_OPA_COVER);
-    bool detail = !strcmp(name, "detail");
-    lv_obj_t *panel = detail ? lv_obj_get_child(surface, 0) : surface;
+    lv_opa_t alpha = overlay_progress(surface, panel);
+    assert(alpha > LV_OPA_TRANSP && alpha < max_alpha);
     assert(lv_obj_get_style_translate_x(panel, 0) || lv_obj_get_style_translate_y(panel, 0));
     snprintf(frame, sizeof frame, "overlay-%s-open-mid", name);
     overlay_frame(frame, false);
-    overlay_wait(180);
-    assert(lv_obj_get_style_opa(surface, 0) == LV_OPA_COVER);
+    overlay_wait(UK_SLIDE_MS + 24);
+    assert(overlay_progress(surface, panel) == max_alpha);
     assert(!lv_obj_get_style_translate_x(panel, 0) && !lv_obj_get_style_translate_y(panel, 0));
     snprintf(frame, sizeof frame, "overlay-%s-open-stable", name);
     overlay_frame(frame, true);
@@ -93,15 +157,25 @@ static void overlay_assert_opening(lv_obj_t *surface, const char *name)
 
 static void overlay_assert_closing(lv_obj_t *surface, const char *name)
 {
+    bool detail = !strcmp(name, "detail");
+    lv_obj_t *panel = detail ? lv_obj_get_child(surface, 0) : surface;
     assert(!lv_obj_has_flag(surface, LV_OBJ_FLAG_HIDDEN) &&
            "closing must retain the surface until its fade completes");
     overlay_wait(48);
-    lv_opa_t alpha = lv_obj_get_style_opa(surface, 0);
-    assert(alpha > LV_OPA_TRANSP && alpha < LV_OPA_COVER);
+    lv_opa_t alpha = overlay_progress(surface, panel);
+    assert(alpha > LV_OPA_TRANSP && alpha < (detail ? LV_OPA_80 : LV_OPA_COVER));
+    if (detail) assert(lv_obj_get_style_translate_x(panel, 0) > 0);
     char frame[80]; snprintf(frame, sizeof frame, "overlay-%s-close-mid", name);
     overlay_frame(frame, false);
-    overlay_wait(180);
+    overlay_wait(UK_SLIDE_MS + 24);
     assert(lv_obj_has_flag(surface, LV_OBJ_FLAG_HIDDEN));
+    if (detail) {
+        lv_area_t screen_area, card_area;
+        lv_obj_get_coords(lv_screen_active(), &screen_area);
+        lv_obj_get_coords(panel, &card_area);
+        assert(card_area.x1 > screen_area.x2 &&
+               "settled exit must park the drawer strictly beyond the right edge");
+    }
     snprintf(frame, sizeof frame, "overlay-%s-close-stable", name);
     overlay_frame(frame, true);
 }
@@ -187,7 +261,7 @@ static void verify_runtime_reduced_motion(lv_indev_t *pointer)
     assert(!UK_NUMBER_REDUCED);
     s_no_settle = true;
     fnos_ui_set_page(3); overlay_wait(800);
-    overlay_text(pointer, "设置"); overlay_wait(180);
+    overlay_text(pointer, "设置"); overlay_wait(UK_SLIDE_MS + 24);
     overlay_text(pointer, "完整");
     assert(uk_motion_reduced());
     overlay_text(pointer, "返回");
@@ -195,10 +269,10 @@ static void verify_runtime_reduced_motion(lv_indev_t *pointer)
     overlay_check_nav_opaque(lv_obj_get_parent(visible_text_clickable(lv_screen_active(), "存储")));
     overlay_stream_probe(true);
     fnos_ui_set_page(3);
-    overlay_text(pointer, "设置"); overlay_wait(180);
+    overlay_text(pointer, "设置"); overlay_wait(UK_SLIDE_MS + 24);
     overlay_text(pointer, "精简");
     assert(!uk_motion_reduced());
-    overlay_text(pointer, "返回"); overlay_wait(180);
+    overlay_text(pointer, "返回"); overlay_wait(UK_SLIDE_MS + 24);
     overlay_stream_probe(false);
     fnos_ui_motion_settle(); uk_anim_settle(lv_screen_active());
     s_no_settle = false;
@@ -216,13 +290,114 @@ static void verify_overlay_motion(lv_indev_t *pointer)
     assert(volume);
     overlay_pointer(pointer, lv_obj_get_parent(volume));
     lv_obj_t *detail = overlay_surface("实体详情", true);
+    /* The first frame is the seeded entry pose: the drawer sits entirely past
+       the right edge, not at a token offset that is already on screen. */
+    lv_obj_t *card = lv_obj_get_child(detail, 0);
+    lv_area_t screen_area, card_area;
+    lv_obj_get_coords(lv_screen_active(), &screen_area);
+    lv_obj_get_coords(card, &card_area);
+    assert(card_area.x1 > screen_area.x2 &&
+           "first detail frame must enter from strictly beyond the right edge");
+    int32_t entry_x = lv_obj_get_style_translate_x(card, 0);
+    assert(entry_x > 0);
+    overlay_assert_travel(card, entry_x);
     overlay_assert_opening(detail, "detail");
+    lv_obj_get_coords(card, &card_area);
+    int32_t rest_y1 = card_area.y1, rest_y2 = card_area.y2;
     int page = fnos_ui_page();
+    lv_opa_t scrim_before = lv_obj_get_style_bg_opa(detail, 0);
+    int32_t x_before = lv_obj_get_style_translate_x(card, 0);
     overlay_text(pointer, "返回列表");
+    assert(lv_obj_get_style_translate_x(card, 0) == x_before &&
+           "closing must continue from the displayed offset");
+    assert(lv_obj_get_style_bg_opa(detail, 0) == scrim_before &&
+           "closing must continue from the displayed scrim");
     /* The still-visible detail mask consumes a navigation hit during exit. */
     overlay_text(pointer, "网络");
     assert(fnos_ui_page() == page && "closing mask must keep background input blocked");
     overlay_assert_closing(detail, "detail");
+
+    /* Interrupt a fresh entry mid-flight: the first closing frame must keep
+       the offset and scrim the card is displaying, not reseed the entry. */
+    volume = visible_text(lv_screen_active(), s_motion_fixture.vols[0].mnt);
+    assert(volume); overlay_pointer(pointer, lv_obj_get_parent(volume));
+    overlay_wait(48);
+    int32_t mid_x = lv_obj_get_style_translate_x(card, 0);
+    lv_opa_t mid_scrim = lv_obj_get_style_bg_opa(detail, 0);
+    assert(mid_x > 0 && "mid-entry close needs a nonzero entry offset");
+    overlay_assert_travel(card, entry_x);
+    overlay_text(pointer, "返回列表");
+    assert(lv_obj_get_style_translate_x(card, 0) == mid_x &&
+           "mid-entry close must continue from the current offset");
+    assert(lv_obj_get_style_bg_opa(detail, 0) == mid_scrim &&
+           "mid-entry close must continue from the current scrim");
+    overlay_wait(UK_SLIDE_MS + 24);
+    assert(lv_obj_has_flag(detail, LV_OBJ_FLAG_HIDDEN));
+    assert(lv_obj_get_style_translate_x(card, 0) == entry_x &&
+           "the settled endpoint must be the seeded right-edge offset");
+
+    volume = visible_text(lv_screen_active(), s_motion_fixture.vols[0].mnt);
+    assert(volume);
+    overlay_pointer(pointer, lv_obj_get_parent(volume));
+    overlay_wait(60);
+    overlay_assert_travel(card, entry_x);
+    int32_t rev_x = lv_obj_get_style_translate_x(card, 0);
+    lv_opa_t rev_scrim = lv_obj_get_style_bg_opa(detail, 0);
+    int32_t tap_x = screen_area.x1 + 40, tap_y = (screen_area.y1 + screen_area.y2) / 2;
+    assert(rev_x > 0);
+    overlay_tap(pointer, tap_x, tap_y);
+    assert(lv_obj_get_style_translate_x(card, 0) == rev_x &&
+           lv_obj_get_style_bg_opa(detail, 0) == rev_scrim &&
+           "scrim close must continue from the displayed frame");
+    overlay_wait(48);
+    assert(lv_obj_get_style_translate_x(card, 0) > rev_x &&
+           lv_obj_get_style_bg_opa(detail, 0) < rev_scrim &&
+           "closing must keep sliding out and thinning the scrim");
+    overlay_assert_travel(card, entry_x);
+    lv_obj_get_coords(card, &card_area);
+    assert(card_area.x1 < screen_area.x2 && "mid-close must still show the drawer");
+    overlay_reverse_once(pointer, card, detail, tap_x, tap_y, entry_x, s_motion_fixture.vols[1].mnt);
+    overlay_reverse_once(pointer, card, detail, tap_x, tap_y, entry_x, s_motion_fixture.vols[0].mnt);
+    overlay_wait(UK_SLIDE_MS + 24);
+    assert(lv_obj_has_flag(detail, LV_OBJ_FLAG_HIDDEN));
+    assert(lv_obj_get_style_translate_x(card, 0) == entry_x &&
+           "reversals must not accumulate a new collapse endpoint");
+    overlay_assert_travel(card, entry_x);
+    lv_obj_get_coords(card, &card_area);
+    assert(card_area.x1 > screen_area.x2 &&
+           "settled exit must park the drawer strictly beyond the right edge");
+
+    /* Another volume's real row callback must retarget the captured detail
+       content and keep the settled vertical pose. */
+    volume = visible_text(lv_screen_active(), s_motion_fixture.vols[1].mnt);
+    assert(volume);
+    overlay_pointer(pointer, lv_obj_get_parent(volume));
+    overlay_wait(UK_SLIDE_MS + 24);
+    lv_obj_get_coords(card, &card_area);
+    assert(visible_text(detail, s_motion_fixture.vols[1].mnt) &&
+           "opening another volume must swap the captured detail content");
+    assert(lv_obj_get_style_translate_x(card, 0) == 0 &&
+           lv_obj_get_style_translate_y(card, 0) == 0 &&
+           "settled detail must not keep an animation offset");
+    assert(card_area.y1 == rest_y1 && card_area.y2 == rest_y2 &&
+           "the drawer's settled vertical pose must not drift");
+    overlay_text(pointer, "返回列表");
+    overlay_wait(UK_SLIDE_MS + 24);
+    assert(lv_obj_has_flag(detail, LV_OBJ_FLAG_HIDDEN));
+
+    /* Reopen and dismiss on the entry frame: the mask must hide without
+       flashing a partially drawn card. */
+    volume = visible_text(lv_screen_active(), s_motion_fixture.vols[0].mnt);
+    assert(volume);
+    overlay_pointer(pointer, lv_obj_get_parent(volume));
+    assert(lv_obj_get_style_translate_x(card, 0) == entry_x &&
+           "reopen must restart from the same right-edge endpoint");
+    lv_obj_get_coords(card, &card_area);
+    assert(card_area.x1 > screen_area.x2);
+    overlay_tap(pointer, tap_x, tap_y);
+    assert(lv_obj_has_flag(detail, LV_OBJ_FLAG_HIDDEN) &&
+           "dismiss at the entry frame must settle hidden");
+    assert(lv_obj_get_style_translate_x(card, 0) == entry_x);
 
     fnos_ui_set_page(3); overlay_wait(800);
     overlay_text(pointer, "设置");
@@ -251,17 +426,17 @@ static void verify_overlay_motion(lv_indev_t *pointer)
     }
     overlay_pointer(pointer, button);
     assert(lv_obj_get_child_count(body) == children+1);
-    /* Rapid reversal follows current opacity, without jumping to a fixed start. */
+    /* Rapid reversal follows current position, without jumping to a fixed start. */
     overlay_text(pointer, "返回");
     assert(lv_obj_get_child_count(body) == children);
     overlay_wait(40);
-    lv_opa_t before = lv_obj_get_style_opa(diagnostics, 0);
+    lv_opa_t before = overlay_progress(diagnostics, diagnostics);
     assert(before > 0 && before < LV_OPA_COVER);
     overlay_text(pointer, "设置");
-    lv_opa_t after = lv_obj_get_style_opa(diagnostics, 0);
-    assert(abs((int)after - (int)before) <= 2 && "reverse must preserve current opacity");
+    lv_opa_t after = overlay_progress(diagnostics, diagnostics);
+    assert(abs((int)after - (int)before) <= 2 && "reverse must preserve current position");
     overlay_frame("overlay-diagnostics-reverse", false);
-    overlay_wait(180);
+    overlay_wait(UK_SLIDE_MS + 24);
     assert(lv_obj_get_style_opa(diagnostics, 0) == LV_OPA_COVER);
     overlay_text(pointer, "返回");
     overlay_text(pointer, "网络");
@@ -287,6 +462,9 @@ static void verify_overlay_motion(lv_indev_t *pointer)
     lv_obj_t *spin = find_widget(wifi, &lv_spinner_class);
     lv_area_t spinner_bounds;
     assert(spin && visible_click_area(spin, &spinner_bounds));
+    int start = lv_arc_get_angle_start(spin);
+    overlay_wait(96);
+    assert(start != lv_arc_get_angle_start(spin));
     overlay_frame("wifi-scan-active", true);
     s_scan_busy = false;
     overlay_wait(500);
@@ -300,7 +478,7 @@ static void verify_overlay_motion(lv_indev_t *pointer)
     overlay_assert_closing(wifi, "wifi");
 
     /* The real diagnostic row is the only writer used to toggle runtime mode. */
-    overlay_text(pointer, "设置"); overlay_wait(180);
+    overlay_text(pointer, "设置"); overlay_wait(UK_SLIDE_MS + 24);
     overlay_text(pointer, "完整");
     assert(uk_motion_reduced());
     overlay_text(pointer, "返回");
@@ -318,6 +496,11 @@ static void verify_overlay_motion(lv_indev_t *pointer)
     volume = visible_text(lv_screen_active(), s_motion_fixture.vols[0].mnt);
     assert(volume); overlay_pointer(pointer, lv_obj_get_parent(volume));
     assert(lv_obj_get_style_opa(detail, 0) == LV_OPA_COVER);
+    assert(lv_obj_get_style_bg_opa(detail, 0) == LV_OPA_80);
+    lv_obj_t *reduced_card = lv_obj_get_child(detail, 0);
+    assert(lv_obj_get_style_opa(reduced_card, 0) == LV_OPA_COVER);
+    assert(!lv_obj_get_style_translate_x(reduced_card, 0) &&
+           !lv_obj_get_style_translate_y(reduced_card, 0));
     overlay_text(pointer, "返回列表");
     assert(lv_obj_has_flag(detail, LV_OBJ_FLAG_HIDDEN));
     overlay_frame("overlay-reduced-stable", true);
@@ -325,14 +508,14 @@ static void verify_overlay_motion(lv_indev_t *pointer)
     overlay_text(pointer, "设置");
     overlay_text(pointer, "精简");
     assert(!uk_motion_reduced());
-    overlay_text(pointer, "返回"); overlay_wait(180);
+    overlay_text(pointer, "返回"); overlay_wait(UK_SLIDE_MS + 24);
     overlay_text(pointer, "配对");
     overlay_assert_opening(pair, "restored-pair");
-    overlay_text(pointer, "关闭"); overlay_wait(180);
+    overlay_text(pointer, "关闭"); overlay_wait(UK_SLIDE_MS + 24);
     fnos_ui_motion_settle(); uk_anim_settle(lv_screen_active());
     s_no_settle = false;
     overlay_record_end();
-    puts("checks: native overlay fades, reverse continuity, modal exit input, runtime reduced and restore PASS");
+    puts("checks: opaque sheets, right-edge entry, fixed close endpoint, close→open reversals, modal exit input, runtime reduced and restore PASS");
 }
 
 /* Separate process: the startup deadline uses the existing frozen board clock. */
@@ -352,7 +535,7 @@ static void verify_boot_wifi_motion(void)
     fnos_ui_motion_settle();
     s_no_settle = false;
     overlay_record_end();
-    puts("checks: first-boot automatic Wi-Fi setup follows the same fade path PASS");
+    puts("checks: first-boot automatic Wi-Fi setup follows the same sheet path PASS");
 }
 
 /* Peak enters/leaves the real network history, then the actual UI declares range. */
@@ -410,4 +593,70 @@ static void verify_product_range_motion(void)
     overlay_record_end();
     s_no_settle = false;
     puts("checks: real product peak entry/expiry, delayed range and static target note timing PASS");
+}
+
+static void verify_startup(void)
+{
+    static const fnos_status_t empty;
+    s_override_status = &empty;
+    fnos_ui_create();
+    overlay_record_start();
+    s_no_settle = true;
+    int cx = s_scr_w/2, cy = s_scr_h/2;
+    const unsigned times[] = {64, 224, 384, 576, 648, 1080};
+    for (unsigned i=0; i<sizeof times / sizeof times[0]; i++) {
+        overlay_wait(times[i] - (i ? times[i-1] : 0));
+        char name[32];
+        snprintf(name, sizeof name, "startup-%04u", times[i]);
+        overlay_frame(name, false);
+        if (uk_motion_reduced() || UK_NUMBER_REDUCED) continue;
+        if (i < 3) assert(s_frame[0] == 0 && s_frame[s_scr_w*s_scr_h-1] == 0);
+        if (i < 2) {
+            assert(s_frame[cy*s_scr_w + cx] != 0);
+            assert((s_frame[cy*s_scr_w + cx + cx/4] != 0) == (i == 1));
+            assert(s_frame[(cy/2)*s_scr_w + cx] == 0);
+        }
+        if (i == 2) assert(s_frame[(cy/2)*s_scr_w + cx] != 0);
+        if (i >= 3) {
+            lv_obj_t *status = visible_text(lv_screen_active(), "等待数据");
+            assert(status);
+            int dx = lv_obj_get_style_translate_x(status, 0);
+            assert(i == 4 ? dx > 0 : dx == 0);
+            if (i != 4) {
+                lv_area_t a;
+                lv_obj_get_coords(status, &a);
+                bool ink = false;
+                for (int y=a.y1; y<=a.y2; y++)
+                    for (int x=a.x1; x<=a.x2; x++)
+                        ink |= s_frame[y*s_scr_w+x] != s_frame[a.y1*s_scr_w+a.x1];
+                assert(ink == (i == 5) && "status should appear once after the boot frame");
+            }
+        }
+    }
+    s_override_status = &s_motion_fixture;
+    regression_tick();
+    if (!uk_motion_reduced() && !UK_NUMBER_REDUCED) {
+        lv_obj_t *status = visible_text(lv_screen_active(), "在线");
+        assert(status && lv_obj_get_style_translate_x(status, 0) > 0);
+        overlay_wait(480);
+        lv_obj_t *image = lv_obj_get_child(lv_obj_get_parent(status), 0);
+        lv_opa_t initial = lv_obj_get_style_image_opa(image, 0);
+        s_motion_clock_us += 1000000;
+        regression_tick();
+        assert(lv_obj_get_style_image_opa(image, 0) != initial);
+        assert(!lv_obj_get_style_translate_x(status, 0));
+        lv_obj_t *nav = lv_obj_get_parent(visible_text_clickable(lv_screen_active(), "总览"));
+        lv_obj_t *icon = lv_obj_get_child(nav, 1);
+        lv_obj_send_event(nav, LV_EVENT_PRESSED, NULL);
+        overlay_wait(240);
+        assert(lv_obj_get_style_translate_y(icon, 0) > 0);
+        overlay_frame("nav-hold", false);
+        lv_obj_send_event(nav, LV_EVENT_PRESS_LOST, NULL);
+        overlay_wait(264);
+        assert(!lv_obj_get_style_translate_y(icon, 0));
+        overlay_frame("nav-release", true);
+    }
+    overlay_record_end();
+    s_no_settle = false;
+    puts("checks: startup dot, beam, compressed frame, status entry, heartbeat and nav rebound PASS");
 }

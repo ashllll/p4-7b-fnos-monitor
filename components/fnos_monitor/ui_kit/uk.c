@@ -3,6 +3,7 @@
 // 这里只有"怎么摆"，"摆什么"在 fnos_ui.c。所有几何都由 flex 决定；
 // 唯一手写的尺寸是圆点直径、发丝线高度、条高（这些是"尺寸"不是"位置"）。
 #include "uk.h"
+#include "third_party/lumen/lm_anim.h"
 #include "uk_spring.h"
 #include "src/widgets/chart/lv_chart_private.h"
 #include "src/core/lv_obj_class_private.h"
@@ -503,7 +504,7 @@ uk_row_t *uk_row_create(lv_obj_t *parent, bool with_led, bool with_bar)
 }
 
 void uk_row_set(uk_row_t *r, const char *l1, const char *l2,
-                const char *val, const char *unit, int32_t pct, uint32_t led_hex, bool animate)
+                const char *val, const char *unit, float pct, uint32_t led_hex, bool animate)
 {
     if (!r) return;
     const bool two = (l2 && l2[0]);
@@ -518,7 +519,9 @@ void uk_row_set(uk_row_t *r, const char *l1, const char *l2,
     /* 第二行同样是 number label（mk_label_raw），没理由比 val 少一层动效：
        卷容量、阵列成员、磁盘读写速率都要逐字符滑动。 */
     uk_number_set_text(r->name2, two ? l2 : "", animate);
-    uk_number_set_text(r->val,val ? val : "",animate && same_reading);
+    if (r->bar && val && strchr(val, '%'))
+        uk_number_set_live(r->val, NULL, val, NULL, animate && same_reading);
+    else uk_number_set_text(r->val, val ? val : "", animate && same_reading);
     uk_set_text(r->unit, "%s", unit ? unit : "");
 
     /* Identity and value share the first line; metadata always occupies the next. */
@@ -543,7 +546,7 @@ void uk_row_set(uk_row_t *r, const char *l1, const char *l2,
         if (pct < 0) lv_obj_add_flag(r->bar, LV_OBJ_FLAG_HIDDEN);
         else {
             lv_obj_remove_flag(r->bar, LV_OBJ_FLAG_HIDDEN);
-            uk_meter_set(r->bar, LV_CLAMP(0, pct, 100) * UK_METER_SCALE, animate && same_reading);
+            uk_meter_set_live(r->bar, lroundf(LV_CLAMP(0, pct, 100) * UK_METER_SCALE), animate && same_reading);
             lv_obj_set_style_bg_color(r->bar, uk_c(uk_pct_color(pct)), LV_PART_INDICATOR);
         }
     }
@@ -999,8 +1002,10 @@ static trend_projection_t trend_projection(lv_obj_t *obj, lv_chart_series_t *s)
     float arrival = 1.f;
     int32_t arriving_x = INT32_MAX;
     if (t->flowing && t->duration && t->target > t->right) {
-        arriving_x = t->right - t->right % TREND_UNIT + TREND_UNIT;
-        arrival = 1.f - (float)(arriving_x - t->right) / TREND_UNIT;
+        int32_t phase = (uint32_t)t->right % TREND_UNIT;
+        arriving_x = t->right - phase + TREND_UNIT;
+        /* Ease only the new height. The history window still follows real time. */
+        arrival = lm_curve(LM_CURVE_STANDARD, (float)phase / TREND_UNIT);
     }
     return (trend_projection_t){
         .arrival = arrival, .arriving_x = arriving_x,

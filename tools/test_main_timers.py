@@ -58,6 +58,20 @@ static void *lv_timer_create(void (*)(void *), int, void *) {
 }
 static void *lv_display_get_default() { return nullptr; }
 static void lv_display_set_tile_cnt(void *, int) {}
+static int frames, backlights;
+static bool black;
+static void *lv_screen_active() { return nullptr; }
+static int lv_obj_get_child_count(void *) { return ui_created; }
+static int lv_color_black() { return 0; }
+static void lv_obj_set_style_bg_color(void *, int color, int) { black = color == 0; }
+static void lv_refr_now(void *) {
+    assert(black && !ui_created && !unlocks);
+    ++frames;
+}
+static void start_backlight() {
+    assert(ready && ui_created == unlocks && frames == 1);
+    ++backlights;
+}
 '''
 checks = r'''
 int main() {
@@ -86,6 +100,7 @@ int main() {
     ready = true;
     lv_ok = true;
     assert(ui_build_locked());
+    assert(frames == 1 && backlights == 2);
     assert(ui_created == 5 && lv_created == 4 && unlocks == 5 && errors == 9);
 }
 '''

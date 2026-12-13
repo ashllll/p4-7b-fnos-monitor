@@ -22,9 +22,9 @@ static inline bool fnos_sample_accept(fnos_sample_clock_t *clock, const fnos_sta
 
 /* A zero interval or unavailable predecessor ends the live run. Pad with its first real value. */
 static inline float fnos_readout_average(const float *values, const uint32_t *intervals,
-                                         int latest, int count)
+                                         int latest, int count, unsigned window_ms)
 {
-    unsigned left = FNOS_READOUT_WINDOW_MS;
+    unsigned left = window_ms;
     double sum = 0;
     float first = values[latest];
     for (int i = latest; count-- > 0 && left && isfinite(values[i]); i = (i ? i : FNOS_HIST_MAX) - 1) {
@@ -34,7 +34,7 @@ static inline float fnos_readout_average(const float *values, const uint32_t *in
         sum += (double)first * part;
         left -= part;
     }
-    return (float)((sum + (double)first * left) / FNOS_READOUT_WINDOW_MS);
+    return (float)((sum + (double)first * left) / window_ms);
 }
 
 /* One publication window: every per-sample history field lives in the same ring slot.
@@ -93,9 +93,9 @@ static inline fnos_readings_t fnos_readout_readings(const fnos_readout_window_t 
 {
     int latest = (w->head + FNOS_HIST_MAX - 1) % FNOS_HIST_MAX;
     return (fnos_readings_t){
-        .cpu = fnos_readout_average(w->cpu, w->interval, latest, w->count),
-        .rx = fnos_readout_average(w->rx, w->interval, latest, w->count),
-        .tx = fnos_readout_average(w->tx, w->interval, latest, w->count),
+        .cpu = fnos_readout_average(w->cpu, w->interval, latest, w->count, FNOS_CPU_WINDOW_MS),
+        .rx = fnos_readout_average(w->rx, w->interval, latest, w->count, FNOS_READOUT_WINDOW_MS),
+        .tx = fnos_readout_average(w->tx, w->interval, latest, w->count, FNOS_READOUT_WINDOW_MS),
         .interval_ms = w->count ? w->interval[latest] : 0,
     };
 }

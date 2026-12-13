@@ -76,6 +76,7 @@
 #define UK_PANEL_GAP     4
 #define UK_HERO_GROW     2
 #define UK_AUX_GROW      1
+#define UK_SLIDE_MS      420
 #define UK_MOTION_MS     160
 #define UK_MOTION_MIN_MS 80
 #define UK_MOTION_DAMPING 10.0f /* critical damping: residual below one logical pixel */

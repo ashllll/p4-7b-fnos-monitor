@@ -22,7 +22,7 @@ static void verify_readout_ring(void)
     double sum = 0;
     for (int i = 0; i < k; i++) sum += n - i;
     double mean = sum / k;
-    assert(fabs(v.cpu - mean) < 1e-3);
+    assert(v.cpu == n);
     assert(fabs(v.rx - 2 * mean) < 1e-3);
     assert(fabs(v.tx - 3 * mean) < 1e-3);
     assert(v.interval_ms == 1000);
