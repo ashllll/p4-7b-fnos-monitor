@@ -15,6 +15,10 @@ extern "C" {
 /* 主机侧自描述：把卡片几何吐成 [card] x= y= w= h= 若干行，
    tools/preview/scroll_gap.js 用它当几何唯一来源（别再手抄卡片表）。 */
 void fnos_ui_dump_card_map(void);
+#ifdef FNOS_UI_TESTING
+/* Returns the CPU trajectory tick; off-page updates run at the data cadence. */
+uint32_t fnos_ui_readout_trajectory(double *cpu, double *rx, double *tx);
+#endif
 /* 同上，但写到指定流：预览器在每个快照时把"这一帧"的卡片几何 + 滚动条事实
    （[bar] 行：LVGL 自己算的条子区域与真实滚动余量）追加进一份逐帧表。
    滚动条审计必须按帧取依据 —— 只在建树那一刻取一次，dense/expanded 这些

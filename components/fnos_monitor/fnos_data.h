@@ -30,7 +30,7 @@ extern "C" {
 #endif
 #define FNOS_HIST_MAX 600                      // 环形缓冲容量（样本数），>= 曲线窗口
 
-enum { FNOS_READOUT_WINDOW_MS = 5000 };
+enum { FNOS_CPU_WINDOW_MS = 1000, FNOS_READOUT_WINDOW_MS = 5000 };
 typedef struct { float cpu, rx, tx; uint32_t interval_ms; } fnos_readings_t;
 
 typedef struct { const char *ifname; float rx_kbs, tx_kbs, rx_total_gb, tx_total_gb;

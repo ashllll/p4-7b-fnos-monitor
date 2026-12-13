@@ -7,7 +7,9 @@ date: 2026-10-20
 
 用户要求保留圆环、条形和图表，全部增加直接贴在图形上的游标，并采用已有算法实现老式指针电流表的惯性。这替代 ADR-0002 的自写临界阻尼求值和指数查表，继续保留位置、速度、真实采样与显示状态分离的合同。
 
-采用 [Ryan Juckett Damped Springs](https://www.ryanjuckett.com/damped-springs/) 的完整开源实现，仅适配 C99 语法。原始许可、版本标识和源码摘要见 [第三方说明](../../components/fnos_monitor/ui_kit/third_party/README.md)。数字字形按 [ADR-0014](0014-telemetry-linear-counter.md) 绘制。接口统一转换秒与毫秒。总览 CPU 圆环与数值同步按 [ADR-0016](0016-linear-live-telemetry.md) 过渡，其他使用弹簧的仪表、条形、入场和页面切换共用求解器。同参数的相邻求值复用精确系数，不再维护自写曲线或近似指数表。
+自动换页和独立仪表的参数见 [0019](0019-screen-motion.md)。
+
+采用 [Ryan Juckett Damped Springs](https://www.ryanjuckett.com/damped-springs/) 的完整开源实现，仅适配 C99 语法。原始许可、版本标识和源码摘要见 [第三方说明](../../components/fnos_monitor/ui_kit/third_party/README.md)。入场和页面切换共用该求解器。数字字形、环表、条形与曲线的动效由 [ADR-0021](0021-s3-cadence.md) 规定。同参数的相邻求值复用精确系数，不再维护自写曲线或近似指数表。
 
 遥测弹簧的默认响应为 600 ms、频率因子 8、临界阻尼比 1.0；单项数字的呈现节拍见 [ADR-0014](0014-telemetry-linear-counter.md)。默认曲线的透明度 10%→90% 实测为 252 ms，原 300 ms / 0.85 配置只有 100 ms。以上由 Kconfig 控制；源采样、历史、告警判断与手势时长不变。圆环数字按量程最大值与实际字体测量固定遮罩，数字字形居于圆心，百分号独立位于下方开口。文本宽度变化时，退场字形的起点和终点同时转换到新坐标系，避免淡出途中横向跳动。
 

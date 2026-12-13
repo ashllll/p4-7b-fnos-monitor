@@ -37,9 +37,9 @@ int main(int argc,char **argv) {
   assert(fnos_data_hist_read_ex(0,out,3,&next,&reset)==3);
   assert(out[0].interval_ms==0 && out[1].interval_ms==200 && out[2].interval_ms==200);
   assert(out[1].cpu==80 && out[1].rx_kbs==1200);
-  assert(s_status.readout.cpu==32 && s_status.readout.rx==240);
+  assert(s_status.readout.cpu==40 && s_status.readout.rx==240);
   host_timer_us+=200000;commit_status(&st,12,200);
-  assert(s_status.readout.cpu==32 && fnos_data_hist_seq()==3);
+  assert(s_status.readout.cpu==40 && fnos_data_hist_seq()==3);
   st.source_seq=1;st.source_ts_ms=100;st.cpu.pct=9;
   commit_status(&st,12,200);
   assert(s_status.readout.cpu==9 && s_status.readout.interval_ms==0);
@@ -356,14 +356,14 @@ int main(void){int32_t x,a,b,c,d,want;int n=0;
 def gauge_test():
  import re
  ui=(ROOT/'components/fnos_monitor/fnos_ui.c').read_text()
- a=ui.index('static int32_t gauge_value(');helper=ui[a:ui.index('\n}',a)+2]
+ a=ui.index('static float gauge_value(');helper=ui[a:ui.index('\n}',a)+2]
  a=ui.index('static const char *fmt_cap(');formatter=ui[a:ui.index('\n}',a)+2]
  aggregates=re.findall(r'    (?:    )?double used = 0, total = 0(?:, free_gb = 0)?;.*?for \(int i = 0; i < st->nvols; i\+\+\) \{.*?\n    (?:    )?\}',ui,re.S)
  assert len(aggregates)==2
  # Extract all actual gauge consumers, including color calls, and require safe entry.
  # 容量条与卷行、采集端统一按可用容量（used + free）算百分比；只认这一条入口。
- expressions=re.findall(r'gauge_value\((vol->pct|v->pct|g->max_c|used / usable \* 100\.0 \+ 0\.5)\)',ui)
- assert set(expressions)=={'vol->pct','v->pct','g->max_c','used / usable * 100.0 + 0.5'},expressions
+ expressions=re.findall(r'gauge_value\((vol->pct|v->pct|g->max_c|used / usable \* 100\.0)\)',ui)
+ assert set(expressions)=={'vol->pct','v->pct','g->max_c','used / usable * 100.0'},expressions
  base=r"""
 #include <stdint.h>
 #include <stdbool.h>
@@ -391,7 +391,7 @@ int main(void){
  struct status st={2,{{FLT_MAX,FLT_MAX,FLT_MAX},{FLT_MAX,FLT_MAX,FLT_MAX}}};
  aggregate0(&st);aggregate1(&st);
  double input[]={FLT_MAX,-FLT_MAX,INFINITY,-INFINITY,NAN,0,42.75,100,101,-0.5};
- int expected[]={100,-1,-1,-1,-1,0,42,100,100,-1};
+ float expected[]={100,-1,-1,-1,-1,0,42.75f,100,100,-1};
  for(unsigned i=0;i<sizeof input/sizeof input[0];i++)assert(gauge_value(input[i])==expected[i]);
  struct {float pct;} vol_obj={FLT_MAX},*vol=&vol_obj,*v=&vol_obj;
  struct {float max_c;} grp={FLT_MAX},*g=&grp;

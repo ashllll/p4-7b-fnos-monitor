@@ -44,6 +44,25 @@ static void verify_live_curve_ramp(void)
     fprintf(stderr, "live curve cursor at 50-ms intervals: %d %d %d %d %d\n", y[0], y[1], y[2], y[3], y[4]);
     assert(y[0] - y[4] >= 40);
     for (int i = 1; i < 4; i++) assert(abs(4*(y[i]-y[0]) - i*(y[4]-y[0])) <= 8);
+
+    /* A step from a flat history exercises vertical easing independently of X. */
+    int weight = 0;
+    for (int i = 0; i < window; i++) weight += LV_MIN(i + 1, window - i);
+    int low = end_value - 16;
+    for (int i = 0; i < 32; i++) uk_trend_push(chart, 0, low, 0);
+    y[0] = range_cursor_y(chart);
+    uk_trend_push(chart, 0, low + 32 * weight, 200);
+    for (int i = 1; i <= 4; i++) {
+        range_advance(50);
+        y[i] = range_cursor_y(chart);
+        assert(y[i] < y[i-1]);
+    }
+    fprintf(stderr, "live step cursor at 50-ms intervals: %d %d %d %d %d\n", y[0], y[1], y[2], y[3], y[4]);
+    assert(y[0] - y[4] >= 180);
+    assert(3 * (y[0] - y[2]) > y[0] - y[4]);
+    /* The on-screen cursor includes the spline and the moving time window. */
+    const int expected[] = {300, 261, 209, 154, 100};
+    for (int i = 0; i < 5; i++) assert(abs(y[i] - expected[i]) <= 1);
     lv_obj_delete(chart);
 }
 

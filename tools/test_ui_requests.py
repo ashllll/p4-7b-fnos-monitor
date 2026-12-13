@@ -142,6 +142,8 @@ motion_prefix = r"""
 #include <stdlib.h>
 #include <math.h>
 #define FNOS_UI_PAGE_COUNT 6
+#define UK_SLIDE_MS 420
+#define LV_MAX(a,b) ((a)>(b)?(a):(b))
 #define UK_MOTION_MS 240
 #define UK_MOTION_MIN_MS 90
 #define UK_MOTION_DAMPING 10
@@ -149,7 +151,7 @@ motion_prefix = r"""
 typedef int lv_obj_t;
 typedef int lv_display_t;
 typedef struct {int unused;} lv_anim_t;
-static struct {int from,to,direction;int32_t offset,start,end,width,velocity,painted,spring_b;bool active,tracking,dragging;uint32_t duration;float phase_velocity,start_velocity;} s_motion;
+static struct {int from,to,direction;int32_t offset,start,end,width,velocity,painted,spring_b;bool active,tracking,dragging,slide;uint32_t duration;float phase_velocity,start_velocity;} s_motion;
 static struct {lv_obj_t *page[6],*viewport,*diagnostics_button,*nav_tracer,*nav_mark[6];} s_ui;
 static bool s_pair_open;
 static bool s_refresh_pending, fail_anim, reduced;
@@ -186,7 +188,7 @@ static void motion_done(lv_anim_t *a){(void)a;}
 static void lv_anim_init(lv_anim_t *a){(void)a;}
 static void lv_anim_set_var(lv_anim_t *a,void *p){(void)a;assert(p==&s_motion);}
 static void lv_anim_set_values(lv_anim_t *a,int x,int y){(void)a;assert(x==0&&y==1024);}
-static void lv_anim_set_duration(lv_anim_t *a,int v){(void)a;assert(v>=90&&v<=240);}
+static void lv_anim_set_duration(lv_anim_t *a,int v){(void)a;assert(s_motion.slide ? (v>=160 && v<=420) : (v>=90 && v<=240));}
 static void lv_anim_set_exec_cb(lv_anim_t *a,void (*cb)(void*,int32_t)){(void)a;assert(cb==motion_exec);}
 static void lv_anim_path_linear(void){}
 static void lv_anim_set_path_cb(lv_anim_t *a,void (*cb)(void)){(void)a;assert(cb==lv_anim_path_linear);}
@@ -204,7 +206,7 @@ static void scenario(bool commit){
  assert(refreshes==before+1 && pairs==refreshes);
 }
 int main(void){
- fail_anim=true;scenario(true);scenario(false);assert(attempts==2);
+ fail_anim=true;scenario(true);s_motion.slide=true;scenario(false);assert(attempts==2);
  reduced=true;scenario(true);assert(attempts==2);reduced=false;
  fail_anim=false;s_motion.offset=-128;s_motion.active=true;s_refresh_pending=true;
  motion_snap(false);assert(s_motion.active && s_refresh_pending && attempts==3);

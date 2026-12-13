@@ -1991,10 +1991,10 @@ static void verify_transitions(void)
     /* 历史时间语义的断言得在本页可见时做：曲线标题在被隐藏的页上（visible_text
        不穿隐藏子树，和看门狗的规则一致）。 */
     fnos_ui_set_page(0);
-    vtick_advance(300); lv_timer_handler();
+    vtick_advance(UK_SLIDE_MS + 20); lv_timer_handler();
     assert(visible_text(lv_screen_active(), "CPU"));
     fnos_ui_set_page(2);
-    vtick_advance(300); lv_timer_handler();
+    vtick_advance(UK_SLIDE_MS + 20); lv_timer_handler();
     assert(visible_text(lv_screen_active(), "网络吞吐 · 最近 7 分钟 · 有断流"));
 
     fnos_ui_set_page(3);
@@ -2216,7 +2216,7 @@ static int assert_usage_bars(lv_obj_t *root, uint32_t color)
 
 static void settle_readout_window(void)
 {
-    /* Fill the source window, then allow a full 0–100 CPU sweep at 0.6 pp/s. */
+    /* Fill the source window, then allow all rate-limited trajectories to settle. */
     for (int ms = 0; ms < 11000; ms += 500) regression_tick();
     vtick_advance(167000);
     regression_tick();
@@ -2238,7 +2238,7 @@ static uint32_t readout_pixels(lv_obj_t *label)
 /* Check the product bindings, not just a standalone number widget. */
 static void verify_page_readout_frames(fnos_status_t *f)
 {
-    if (UK_NUMBER_REDUCED || UK_NUMBER_MS < 480 || UK_NUMBER_PRESENT_MS > 200) return;
+    if (UK_NUMBER_REDUCED || !UK_NUMBER_MS || !UK_NUMBER_TRAVEL_PCT) return;
     assert(f->ntemps >= 2 && !strcmp(f->temps[0].dev, f->temps[1].dev));
     f->ntemps = 2;
     const int pages[] = {0, 2, 3, 4};
@@ -2257,16 +2257,18 @@ static void verify_page_readout_frames(fnos_status_t *f)
         for (int sample = 1; sample <= 3; sample++) {
             f->source_seq++; f->source_ts_ms += 200;
             f->mem.pct = 31 + 10 * sample;
-            f->http_ms = 31 + 40 * sample; /* Integer ms need a large enough ramp to distinguish frames. */
+            f->http_ms = 31 + 20 * sample; /* Integer ms need a large enough ramp to distinguish frames. */
             f->temps[0].c = f->mem.pct; f->temps[1].c = f->mem.pct + 1;
-            for (int frame = 0; frame < 10; frame++) {
+            /* A target sampled at the end of the last second still needs its full roll. */
+            int frames = sample == 3 ? 70 : 50;
+            for (int frame = 0; frame < frames; frame++) {
                 vtick_advance(20); lv_timer_handler(); lv_refr_now(NULL);
                 uint32_t next = readout_pixels(label);
                 changes += next != ink; ink = next;
             }
         }
-        fprintf(stderr, "page %d: %u visible changes across 30 frames (%s)\n", page, changes, lv_label_get_text(label));
-        assert(changes >= 12 && !strcmp(lv_label_get_text(label), page == 2 ? "151" : page == 3 ? "62.0" : "61.0"));
+        fprintf(stderr, "page %d: %u visible changes across 170 frames (%s)\n", page, changes, lv_label_get_text(label));
+        assert(changes >= 12 && !strcmp(lv_label_get_text(label), page == 2 ? "91" : page == 3 ? "62.0" : "61.0"));
     }
 }
 
@@ -2301,21 +2303,23 @@ static void verify_readout_window(void)
     lv_obj_t *gauge = overview_object("CPU", &lv_arc_class);
     lv_refr_now(NULL);
     unsigned changes = 0, gap = 0, max_gap = 0;
-    /* The screen misses the pulse; reduced motion exposes its exact five-second mean before slew. */
+    /* The screen misses the pulse; reduced motion exposes its exact weight in each window before slew. */
     uk_motion_set_reduced(true);
     f.source_seq++; f.source_ts_ms += 200; f.cpu.pct = 80; f.net.rx_kbs = 12*1024;
     vtick_advance(200); preview_publish(&f);
     f.source_seq++; f.source_ts_ms += 200; f.cpu.pct = 30; f.net.rx_kbs = 2*1024;
     vtick_advance(200); preview_publish(&f);
     regression_tick(); regression_tick();
-    assert(!strcmp(lv_label_get_text(cpu), "32.0") && !strcmp(lv_label_get_text(rx), "2.40"));
+    assert(!strcmp(lv_label_get_text(cpu), "40.0") && !strcmp(lv_label_get_text(rx), "2.40"));
     uk_motion_set_reduced(false);
     f.source_seq = 1; f.source_ts_ms = 10000;
     regression_tick(); lv_refr_now(NULL);
     uint32_t cpu_ink = readout_pixels(cpu), rx_ink = readout_pixels(rx);
+    unsigned cpu_roll_frames = 0, rx_roll_frames = 0, changed_at = 0, rest_frames = 0;
+    unsigned rate_changes = 0, rate_changed_at = 0;
     double max_error = 0;
     float last_cpu = 30, last_rx = 2;
-    /* The input steps at 200 ms. Repeated real samples arrive during the entire ramp. */
+    /* The two windows finish at different times but publish on the same beat. */
     for (unsigned ms = 20; ms <= 8000; ms += 20) {
         if (ms % 200 == 0) {
             f.source_seq++; f.source_ts_ms += 200;
@@ -2324,31 +2328,64 @@ static void verify_readout_window(void)
         vtick_advance(20); lv_timer_handler(); lv_refr_now(NULL);
         float stamp = atof(lv_label_get_text(cpu)), rate = atof(lv_label_get_text(rx));
         uint32_t c = readout_pixels(cpu), r = readout_pixels(rx);
-        double t = fmin(1., fmax(0., ((double)ms - 200) / 5000));
-        max_error = fmax(max_error, fabs(stamp - (30 + 2.5*t)));
+        /* Reduced motion displays the latest complete sample without interpolation. */
+        double elapsed = animate ? (double)ms - 200 : (ms / 200) * 200;
+        double t = fmin(1., fmax(0., elapsed / 1000));
+        double cpu_path, rx_path, tx_path;
+        fnos_ui_readout_trajectory(&cpu_path, &rx_path, &tx_path);
+        max_error = fmax(max_error, fabs(cpu_path - (30 + 2.5*t)));
         assert(stamp >= last_cpu && rate >= last_rx);
         if (stamp != last_cpu) {
+            if (animate) {
+                if (changes) assert(ms - changed_at >= 1000 && ms - changed_at <= 1100);
+                assert(fabs(cpu_path - stamp) <= .051 && fabs(rx_path / 1024 - rate) <= .0051);
+                assert(rate != last_rx);
+            }
+            changed_at = ms;
             changes++;
             assert(c != cpu_ink);
         }
-        if (rate != last_rx) assert(r != rx_ink);
+        if (rate != last_rx) {
+            if (animate && rate_changes) assert(ms - rate_changed_at >= 1000 && ms - rate_changed_at <= 1100);
+            rate_changed_at = ms;
+            rate_changes++;
+            assert(r != rx_ink);
+        }
+        if (stamp == last_cpu && c != cpu_ink) cpu_roll_frames++;
+        if (rate == last_rx && r != rx_ink) rx_roll_frames++;
         if (ms > 200 && ms <= 5200) {
-            gap = stamp == last_cpu ? gap + 20 : 0;
+            gap = rate == last_rx ? gap + 20 : 0;
             max_gap = LV_MAX(max_gap, gap);
         }
-        if (ms > 5600) assert(c == cpu_ink && r == rx_ink);
-        assert(fabs((stamp - 30) / 10 - (rate - 2)) < .011);
-        assert(fabs(lv_arc_get_value(gauge) / (double)UK_METER_SCALE - stamp) < .16);
+        if (animate && rate_changes && ms - rate_changed_at >= 420) {
+            assert(c == cpu_ink && r == rx_ink);
+            if (ms < 5200) rest_frames++;
+        }
+        if (ms >= 2500) {
+            assert(stamp == 32.5f);
+            assert(lv_arc_get_value(gauge) == 3250);
+        }
+        if (ms > 6600) assert(c == cpu_ink && r == rx_ink);
+        if (ms >= 6500) assert(rate == 2.25f);
+        if (!animate || ms - changed_at >= 420)
+            assert(fabs(lv_arc_get_value(gauge) / (double)UK_METER_SCALE - stamp) < .16);
         last_cpu = stamp; last_rx = rate; cpu_ink = c; rx_ink = r;
     }
-    fprintf(stderr, "Continuous step: %u visible changes, longest unchanged %.2f s, max CPU error %.2f pp\n",
+    fprintf(stderr, "Step: %u visible changes, longest unchanged %.2f s, max CPU trajectory error %.2f pp\n",
             changes, max_gap/1000., max_error);
-    assert(last_cpu == 32.5f && last_rx == 2.25f && changes >= 20U);
-    assert(max_gap <= (animate ? 260U : 400U) && max_error < (animate ? .15 : .14));
+    assert(last_cpu == 32.5f && last_rx == 2.25f);
+    assert(animate ? changes == 2 : changes == 5);
+    assert(animate ? rate_changes >= 5 && rate_changes <= 6 : rate_changes >= 20U);
+    fprintf(stderr, "Intermediate glyph frames with unchanged targets: CPU=%u RX=%u\n",
+            cpu_roll_frames, rx_roll_frames);
+    if (animate && UK_NUMBER_MS >= 160 && UK_NUMBER_TRAVEL_PCT)
+        assert(cpu_roll_frames >= changes && rx_roll_frames >= rate_changes);
+    assert(max_gap <= (animate ? 1100U : 400U) && max_error < (animate ? .15 : .14));
+    if (animate) assert(rest_frames >= 100);
 
     /* A 1 Hz source delivered up to one poll late spans several five-second boundaries. */
     unsigned next = 1, cpu_gap = 0, rx_gap = 0, longest = 0;
-    float half_second_cpu = 0, half_second_rx = 0, speed_error = 0, rx_speed_error = 0;
+    double half_second_cpu = 0, half_second_rx = 0, speed_error = 0, rx_speed_error = 0;
     for (unsigned ms = 20; ms <= 16000; ms += 20) {
         if (ms == next*1000 + (next%3 == 0 ? 200 : 0)) {
             f.source_seq++; f.source_ts_ms += 1000;
@@ -2362,15 +2399,17 @@ static void verify_readout_window(void)
             cpu_gap = stamp == last_cpu ? cpu_gap + 20 : 0;
             rx_gap = rate == last_rx ? rx_gap + 20 : 0;
             longest = LV_MAX(longest, LV_MAX(cpu_gap, rx_gap));
-            if (animate) assert(stamp - last_cpu <= .31 && last_rx - rate <= .11);
+            if (animate) assert(stamp - last_cpu <= .61 && last_rx - rate <= .11);
         }
         if (ms >= 8000 && ms % 500 == 0) {
+            double path_cpu, path_rx, path_tx;
+            fnos_ui_readout_trajectory(&path_cpu, &path_rx, &path_tx);
             if (half_second_cpu > 0) {
-                speed_error = fmaxf(speed_error, fabsf(stamp - half_second_cpu - .25f));
-                rx_speed_error = fmaxf(rx_speed_error, fabsf(half_second_rx - rate - .025f));
+                speed_error = fmax(speed_error, fabs(path_cpu - half_second_cpu - .25f));
+                rx_speed_error = fmax(rx_speed_error, fabs(half_second_rx - path_rx/1024 - .025f));
             }
-            half_second_cpu = stamp;
-            half_second_rx = rate;
+            half_second_cpu = path_cpu;
+            half_second_rx = path_rx/1024;
         }
         last_cpu = stamp; last_rx = rate;
     }
@@ -2379,8 +2418,7 @@ static void verify_readout_window(void)
     fprintf(stderr, "Half-second max deviation on steady ramps: CPU %.2f pp, RX %.3f MB/s\n",
             speed_error, rx_speed_error);
     if (animate) assert(speed_error < .11f && rx_speed_error < .015f);
-    /* A 0.1 pp digit at 0.5 pp/s takes 200 ms; allow one 100 ms presentation cadence. */
-    assert(longest <= (animate ? 300U : 1200U) && last_cpu > 38.25 && last_rx < 1.67);
+    assert(longest <= (animate ? 1100U : 1200U) && last_cpu > 37.75 && last_rx < 1.72);
     /* Producer keeps sampling through a 400 ms UI stall; recovery must keep its slope. */
     const int64_t saved_clock = s_motion_clock_us;
     const float saved_tx = f.net.tx_kbs;
@@ -2419,8 +2457,12 @@ static void verify_readout_window(void)
             if (ms % 20 || (ms > 10000 && ms < 10400)) continue;
             lv_timer_handler(); lv_refr_now(NULL);
             if (ms >= 10400 && (ms - 10400) % 200 == 0) {
+                double c, r, t;
+                fnos_ui_readout_trajectory(&c, &r, &t);
+                const double path[] = {page ? r/1024 : c, page ? t/1024 : r/1024, (r+t)/1024};
                 for (int j = 0; j < (page ? 3 : 2); j++) {
-                    double value = atof(lv_label_get_text(labels[j]));
+                    double value = path[j];
+                    assert(fabs(atof(lv_label_get_text(labels[j])) - value) <= slope[j]*1.1 + tolerance[j]);
                     if (ms > 10400 && animate) {
                         double error = fabs(value - previous[j] - slope[j]*.2);
                         max_error[j] = fmax(max_error[j], error);
@@ -2476,7 +2518,7 @@ static void verify_readout_window(void)
     double last_kbs = 1433.6;
     unsigned elapsed = 0;
     const unsigned intervals[] = {19, 52, 29};
-    for (unsigned frame = 0; elapsed < 5600; frame++) {
+    for (unsigned frame = 0; elapsed < 6600; frame++) {
         unsigned dt = intervals[frame % 3];
         elapsed += dt;
         if (elapsed % 200 == 0) { f.source_seq++; f.source_ts_ms += 200; }
@@ -2485,7 +2527,10 @@ static void verify_readout_window(void)
         assert(!strcmp(scale, "MB/s") || !strcmp(scale, "KB/s"));
         double kbs = atof(lv_label_get_text(down)) * (!strcmp(scale, "MB/s") ? 1024 : 1);
         double expected = 1433.6 - 533.6 * fmin(elapsed / 5000., 1.);
-        assert(kbs <= last_kbs && fabs(kbs - expected) < 62);
+        double c, r, t;
+        fnos_ui_readout_trajectory(&c, &r, &t);
+        assert(fabs(r - expected) < 62);
+        assert(kbs <= last_kbs && fabs(kbs - r) < 125);
         last_kbs = kbs;
     }
     assert(last_kbs == 900 && !strcmp(lv_label_get_text(unit), "KB/s"));
@@ -2505,10 +2550,10 @@ static void verify_readout_window(void)
     /* Duplicates cannot increase the weight of a short sample. */
     f.cpu.pct = 80; f.source_seq++; f.source_ts_ms += 125;
     regression_tick(); regression_tick();
-    assert(!strcmp(lv_label_get_text(cpu), "21.5"));
-    f.cpu.pct = 20; f.source_seq++; f.source_ts_ms += 4900;
+    assert(!strcmp(lv_label_get_text(cpu), "27.5"));
+    f.cpu.pct = 20; f.source_seq++; f.source_ts_ms += 900;
     regression_tick();
-    assert(fabs(atof(lv_label_get_text(cpu)) - 21.2) <= .1);
+    assert(fabs(atof(lv_label_get_text(cpu)) - 26.0) <= .1);
     f.source_seq++; f.source_ts_ms += 200;
     regression_tick();
     assert(!strcmp(lv_label_get_text(cpu), "20.0"));
@@ -2529,9 +2574,9 @@ static void verify_readout_window(void)
     f.source_seq = f.source_ts_ms = 0; f.recv_ms = 1000; f.cpu.pct = 5;
     regression_tick();
     assert(!strcmp(lv_label_get_text(cpu), "5.0"));
-    f.recv_ms += 1000; f.cpu.pct = 25;
+    f.recv_ms += 200; f.cpu.pct = 25;
     regression_tick();
-    f.recv_ms += 4000; f.cpu.pct = 5;
+    f.recv_ms += 800; f.cpu.pct = 5;
     for (int k = 0; k < 10; k++) regression_tick();
     assert(!strcmp(lv_label_get_text(cpu), "9.0"));
     s_state = previous_state;
@@ -2598,6 +2643,23 @@ static void verify_usage_colors(void)
         assert(assert_usage_bars(body, colors[i]) == 1);
         assert(assert_usage_bars(overview_object("存储卷", &lv_obj_class), colors[i]) == 1);
         char frame[64]; snprintf(frame, sizeof frame, "%s-storage", frames[i]); snapshot(frame);
+    }
+    /* A sub-percent move must survive both capacity and per-volume paths. */
+    fixture.vols[0].used_gb = fixture.vols[0].pct = 42.75f;
+    fixture.vols[0].free_gb = 57.25f;
+    for (int page = 0; page < 2; page++) {
+        fnos_ui_set_page(page); regression_tick();
+        lv_obj_t *summary = page ? visible_text(lv_screen_active(), "已用空间") : NULL;
+        assert(!page || summary);
+        lv_obj_t *body = page ? lv_obj_get_parent(lv_obj_get_parent(lv_obj_get_parent(summary))) :
+                                overview_object("存储容量", &lv_obj_class);
+        lv_obj_t *list = overview_object(page ? "存储卷" : "卷占用", &lv_obj_class);
+        lv_obj_t *bars[] = {find_widget(body, &lv_bar_class), find_widget(list, &lv_bar_class)};
+        for (int j = 0; j < 2; j++) {
+            assert(bars[j]);
+            uk_meter_settle(bars[j]);
+            assert(lv_bar_get_value(bars[j]) == 4275);
+        }
     }
     /* Actual Alerts tile, including exact shared thresholds and health overrides. */
     const float capacity[] = {UK_PCT_WARM - 0.25f, UK_PCT_WARM,
@@ -3460,7 +3522,8 @@ static void verify_detail_freshness(void)
             for (lv_obj_t *row = entity; row && !bar; row = lv_obj_get_parent(row))
                 bar = find_widget(row, &lv_bar_class);
             assert(bar);
-            assert(lv_bar_get_value(bar) == (kind == 0 ? 54 : 45) * UK_METER_SCALE);
+            float sample = kind == 0 ? fixture.vols[0].pct : fixture.temps[0].c;
+            assert(lv_bar_get_value(bar) == lroundf(sample * UK_METER_SCALE));
         }
         for (unsigned state = 0; state < sizeof states / sizeof states[0]; state++) {
             assert(fnos_status_text(&fixture, &fixture.mods[module].status, "%s", states[state]));
@@ -3730,6 +3793,18 @@ static void verify_temperature_colors(void)
     click_object_center(name);
     lv_obj_t *block = temperature_device_block(name);
     assert(block && visible_text(block, "Sensor 0"));
+    lv_obj_t *note = visible_text_containing(lv_screen_active(), "最热 Temperature device");
+    assert(note);
+    lv_obj_t *hero = visible_text(lv_obj_get_parent(note), "20.0");
+    assert(hero);
+    fixture.temps[0].c = 21;
+    vtick_advance(1000); lv_timer_handler();
+    assert(!strcmp(lv_label_get_text(hero), "21.0"));
+    if (UK_NUMBER_MS && UK_NUMBER_TRAVEL_PCT && !UK_NUMBER_REDUCED && !uk_motion_reduced())
+        assert(lv_anim_get(hero, NULL));
+    fixture.temps[1].c = 22;
+    vtick_advance(fnos_ui_refresh_period_ms()); lv_timer_handler();
+    assert(!strcmp(lv_label_get_text(hero), "22.0") && !lv_anim_get(hero, NULL));
     const float values[] = {-5, 0, UK_TEMP_WARM - .1f, UK_TEMP_WARM,
                            (UK_TEMP_WARM + UK_TEMP_DANGER) / 2, UK_TEMP_DANGER, UK_TEMP_DANGER + 5};
     const uint32_t colors[] = {UK_OK, UK_OK, UK_OK, UK_WARN, UK_WARN, UK_DANGER, UK_DANGER};
@@ -3737,7 +3812,7 @@ static void verify_temperature_colors(void)
         fnos_ui_set_night(night != 0);
         for (unsigned i = 0; i < sizeof values / sizeof values[0]; i++) {
             for (int k = 0; k < fixture.ntemps; k++) fixture.temps[k].c = values[i];
-            regression_tick(); regression_tick(); /* Cross the existing 600ms numeric presentation beat. */
+            regression_tick(); regression_tick(); /* Cross the live sampling interval. */
             char value[32]; snprintf(value, sizeof value, "%.1f", values[i]);
             assert(assert_temperature_readings(lv_screen_active(), value, colors[i]) >= 5);
             assert(assert_usage_bars(block, colors[i]) == 1);
@@ -4164,6 +4239,7 @@ static void verify_ui_regressions(void)
     assert(visible_text(lv_screen_active(), "容器服务"));
     click_text("系统"); click_text("系统");
     assert(visible_text(lv_screen_active(), "容器服务"));
+    regression_tick(); /* The closing sheet still intercepts navigation. */
 
     fixture.online = true;
     fixture.nalerts = 0;
@@ -4171,6 +4247,7 @@ static void verify_ui_regressions(void)
     fixture.recv_ms = esp_timer_get_time() / 1000;
     fnos_ui_set_page(4);
     regression_tick();
+    assert(fnos_ui_page() == 4);
     lv_obj_t *name = visible_text(lv_screen_active(), "Demo Processor");
     assert(name);
     lv_obj_t *cpu = temperature_device_block(name);
@@ -4236,6 +4313,7 @@ static void verify_temperature_protocol_limit(void)
     s_override_status = &fixture;
     fnos_ui_set_page(4);
     regression_tick();
+    assert(fnos_ui_page() == 4);
     lv_obj_t *name = visible_text(lv_screen_active(), "Demo Processor");
     assert(name);
     lv_obj_t *cpu = temperature_device_block(name);
@@ -4781,7 +4859,7 @@ static void verify_wifi(void)
     vtick_advance(500); lv_timer_handler();
     assert(visible_text(lv_screen_active(), "完成"));
     wifi_click("完成");
-    vtick_advance(UK_REVEAL_MS + 20); lv_timer_handler();
+    vtick_advance(UK_SLIDE_MS + 20); lv_timer_handler();
     assert(!visible_text(lv_screen_active(), "接入 Wi-Fi"));
 
     /* ── M05：已经在线时改密码 ────────────────────────────────────────────
@@ -4831,6 +4909,7 @@ static void verify_wifi(void)
 
     /* Narrower side-by-side fields must retain protocol-length input and a full keyboard. */
     wifi_click("Demo");
+    vtick_advance(UK_SLIDE_MS + 20); lv_timer_handler();
     wifi_click("手动输入");
     vtick_advance(500); lv_timer_handler();
     char input_ssid[33], input_password[64];
@@ -4916,6 +4995,7 @@ static void verify_pairing(void)
     s_state = ST_HEALTHY;   /* 只有健康快照才有完整的温度通道，用 ST_LIVE 会断言到空数据 */
     vtick_advance(500); lv_timer_handler();
     click_text("配对");                       /* 侧栏入口：切到系统页并盖上配对卡 */
+    vtick_advance(UK_SLIDE_MS + 20); lv_timer_handler();
     assert(visible_text(lv_screen_active(), "与 NAS 配对"));
     assert_pair_keypad_visible();
     pair_key_in_place("0"); pair_key_in_place("确认");
@@ -5489,6 +5569,15 @@ static void motion_response_probe(motion_record_t *record, int base, int target,
     for (unsigned t = 1; t <= record->hold; t++) {
         vtick_advance(1); lv_timer_handler();
         motion_probe_log(csv, record, "api", t, outgoing, incoming);
+        if (t == 112 && !uk_motion_reduced() && !UK_NUMBER_REDUCED) {
+            lv_area_t top, bottom;
+            lv_obj_get_coords(incoming, &top);
+            lv_obj_get_coords(outgoing, &bottom);
+            int shown = motion_visible_width(incoming);
+            assert(shown > 0 && shown < width);
+            assert(top.x1 == area.x1 + width - shown);
+            assert(bottom.x1 == area.x1 - shown * 40 / 128);
+        }
         if (first_move < 0 && motion_visible_width(incoming) > 0) {
             first_move = (int)t;
             motion_frame(record, "response-api-first", false);
@@ -5501,8 +5590,9 @@ static void motion_response_probe(motion_record_t *record, int base, int target,
     printf("response: api first=%dms page=%dms content=%dms complete=%dms\n",
            first_move, page_complete, content_complete, api_complete);
     if (response_budget) assert(first_move >= 0 && (unsigned)first_move <= response_budget);
-    if (complete_budget)
-        assert(page_complete >= 0 && content_complete >= 0 && (unsigned)api_complete <= complete_budget);
+    unsigned slide_budget = motion_ms(scn.motion_complete_ms, "PREVIEW_MOTION_COMPLETE_MS", 440, true);
+    if (slide_budget)
+        assert(page_complete >= 0 && content_complete >= 0 && (unsigned)api_complete <= slide_budget);
     motion_frame(record, "response-api-stable", true);
     assert(!memcmp(target_pixels, s_frame, bytes));
 
@@ -5643,7 +5733,7 @@ static void motion_third_target(motion_record_t *record, int base, int target)
     int latest = (third + 1) % FNOS_UI_PAGE_COUNT;
     if (latest == base || latest == target) latest = third;
     fnos_ui_set_page(latest);
-    motion_wait(record, record->hold, "third-continue", true);
+    motion_wait(record, record->hold + UK_SLIDE_MS, "third-continue", true);
     assert(fnos_ui_page() == latest);
     assert(!lv_obj_has_flag(motion_native_page(latest), LV_OBJ_FLAG_HIDDEN));
     motion_frame(record, "third-stable", true);
@@ -7465,7 +7555,12 @@ int main(int argc, char **argv)
         record_narrowing(); return preview_finish();
     }
     if (scn.numbers) { record_numbers(); return preview_finish(); }
+    if (scn.data_motion && !strcmp(scn.data_motion, "startup")) {
+        verify_startup();
+        return preview_finish();
+    }
     fnos_ui_create();
+    fnos_ui_motion_settle();
     if (scn.net_geometry) {
         verify_net_geometry(scn.net_geometry);
         return preview_finish();

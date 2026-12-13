@@ -421,6 +421,125 @@ static bool local_i32_is(lv_obj_t *obj, lv_style_prop_t prop, int32_t value)
 
 
 
+/* The S3 verdict starts just beyond the right edge. Clip it inside its own chip. */
+static void verdict_step(void *chip, int32_t ms)
+{
+    float velocity;
+    float x = uk_spring_value(1, 0, 0, uk_spring_response_for(ms, 1000, 6.2831853f*3.6f, .82f), &velocity);
+    int dx = ms == 400 ? 0 : lroundf(x * (lv_obj_get_width(chip) + UK_S2));
+    for (int i = 0; i < 2; i++)
+        lv_obj_set_style_translate_x(lv_obj_get_child(chip, i), dx, 0);
+}
+
+static void verdict_enter(lv_obj_t *chip)
+{
+    lv_anim_delete(chip, verdict_step);
+    if (!motion_reduced()) {
+        lv_anim_t a;
+        lv_anim_init(&a);
+        lv_anim_set_var(&a, chip);
+        lv_anim_set_values(&a, 0, 400);
+        lv_anim_set_duration(&a, 400);
+        lv_anim_set_exec_cb(&a, verdict_step);
+        if (lv_anim_start(&a)) return;
+    }
+    verdict_step(chip, 400);
+}
+
+static lv_draw_buf_t *s_boot_frame, *s_boot_scaled;
+static int32_t s_boot_ms;
+
+static void boot_draw(lv_event_t *e)
+{
+    lv_layer_t *layer = lv_event_get_layer(e);
+    int w = s_boot_frame->header.w, h = s_boot_frame->header.h;
+    lv_area_t screen = {0, 0, w-1, h-1};
+    lv_draw_rect_dsc_t d;
+    lv_draw_rect_dsc_init(&d);
+    d.bg_color = lv_color_black();
+    if (s_boot_ms < 300) lv_draw_rect(layer, &d, &screen);
+    if (!s_boot_ms) return;
+    d.bg_color = lv_color_white();
+    int width = w, height;
+    if (s_boot_ms < 108) {
+        float p = s_boot_ms / 108.f;
+        width = height = 2 * LV_MAX(1, lroundf((.6f + 2.2f*p) * w / 128));
+        d.radius = LV_RADIUS_CIRCLE;
+        d.bg_opa = lroundf(255 * (.4f + .6f*p));
+    } else if (s_boot_ms < 300) {
+        float p = (s_boot_ms - 108) / 192.f;
+        float t = p < .5f ? p : 1-p;
+        float k = 4*t*t*t;
+        width = LV_MAX(2, lroundf(w * (p < .5f ? k : 1-k)));
+        height = LV_MAX(2, h/32);
+    } else {
+        float t = (600 - s_boot_ms) / 300.f;
+        float scale = 1 - t*t*t;
+        height = LV_MAX(1, lroundf(h * scale));
+        lv_draw_image_dsc_t image;
+        lv_draw_image_dsc_init(&image);
+        image.src = s_boot_scaled;
+        lv_draw_image(layer, &image, &screen);
+        if (scale >= .35f) return;
+        d.bg_opa = LV_MIN(255, lroundf(255 * (.35f-scale)/.30f));
+    }
+    lv_area_t beam = {(w-width)/2, (h-height)/2, (w-width)/2+width-1, (h-height)/2+height-1};
+    lv_draw_rect(layer, &d, &beam);
+}
+
+static void boot_step(void *layer, int32_t ms)
+{
+    s_boot_ms = ms;
+    if (ms >= 300) {
+        /* The beam expands monotonically. Copy whole RGB565 rows once per tick, not per draw tile. */
+        int h = s_boot_frame->header.h, stride = s_boot_frame->header.stride;
+        float t = (600 - ms) / 300.f;
+        int height = LV_MAX(1, lroundf(h * (1 - t*t*t)));
+        uint8_t *dst = s_boot_scaled->data + ((h-height)/2)*stride;
+        for (int y = 0; y < height; y++) {
+            int src = (2*y+1)*h / (2*height);
+            memcpy(dst + y*stride, s_boot_frame->data + src*stride, stride);
+        }
+    }
+    lv_obj_invalidate(layer);
+}
+
+static void boot_done(lv_anim_t *a)
+{
+    lv_obj_remove_event_cb(lv_layer_top(), boot_draw);
+    lv_draw_buf_destroy(s_boot_frame);
+    lv_draw_buf_destroy(s_boot_scaled);
+    s_boot_frame = s_boot_scaled = NULL;
+    lv_obj_invalidate(lv_layer_top());
+    if (a && s_boot_ms == 600 && !motion_reduced()) verdict_enter(s_ui.h_chip);
+}
+
+static void boot_start(void)
+{
+    if (motion_reduced()) return;
+    /* The live status enters after the beam, so keep it out of the frozen frame. */
+    verdict_step(s_ui.h_chip, 0);
+    s_boot_frame = lv_snapshot_take(s_ui.screen, LV_COLOR_FORMAT_RGB565);
+    verdict_step(s_ui.h_chip, 400);
+    if (!s_boot_frame) return;
+    lv_obj_t *layer = lv_layer_top();
+    s_boot_scaled = lv_draw_buf_create(s_boot_frame->header.w, s_boot_frame->header.h,
+                                       LV_COLOR_FORMAT_RGB565, s_boot_frame->header.stride);
+    if (!s_boot_scaled || !lv_obj_add_event_cb(layer, boot_draw, LV_EVENT_DRAW_POST, NULL)) {
+        boot_done(NULL);
+        return;
+    }
+    lv_draw_buf_clear(s_boot_scaled, NULL);
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, layer);
+    lv_anim_set_values(&a, 0, 600);
+    lv_anim_set_duration(&a, 600);
+    lv_anim_set_exec_cb(&a, boot_step);
+    lv_anim_set_deleted_cb(&a, boot_done);
+    if (!lv_anim_start(&a)) boot_done(NULL);
+}
+
 /* Text remains the primary state encoding. An unknown host has no status glyph. */
 static void chip_set_glow(lv_obj_t *chip, const char *txt, uint32_t rgb,
                           const lv_image_dsc_t *glyph)
@@ -429,12 +548,17 @@ static void chip_set_glow(lv_obj_t *chip, const char *txt, uint32_t rgb,
     lv_obj_t *image = lv_obj_get_child(chip, 0);
     lv_obj_t *lbl = lv_obj_get_child(chip, 1);   /* 第 1 个是文字 */
     if (lbl) {
+        bool changed = strcmp(lv_label_get_text(lbl), txt) != 0;
         set_txt(lbl, "%s", txt);
+        if (changed && !s_boot_frame) verdict_enter(chip);
         lv_obj_set_style_text_color(lbl, uk_c(rgb), 0);
     }
     if (image) {
         if (glyph && lv_image_get_src(image) != glyph) lv_image_set_src(image, glyph);
-        lv_obj_set_style_image_opa(image, glyph ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+        /* No user LED on the display BSP. Keep the status text solid throughout the heartbeat. */
+        bool dim = glyph == &michka_host_status_online && !motion_reduced() &&
+                   (esp_timer_get_time() / 1000000) % 2;
+        lv_obj_set_style_image_opa(image, !glyph ? LV_OPA_TRANSP : dim ? LV_OPA_50 : LV_OPA_COVER, 0);
     }
 }
 
@@ -481,11 +605,11 @@ static lv_obj_t *mk_page(lv_obj_t *content)
 /* 容量 / 速率 / 时长 / 数据年龄 */
 /* Progress coordinates are bounded by the existing 0..100 bar range. Keep
    original measurements in labels; reject nonfinite coordinates before casts. */
-static int32_t gauge_value(double value)
+static float gauge_value(double value)
 {
     if (!isfinite(value) || value < 0) return -1;
     if (value >= 100) return 100;
-    return (int32_t)value;
+    return (float)value;
 }
 
 static const char *fmt_cap(char *b, size_t n, double gb)
@@ -742,13 +866,17 @@ static void foot_band_cb(lv_event_t *e) { (void)e; fnos_ui_set_page(5); }
 
 
 
-/* Seven persistent surfaces share the existing LVGL scheduler and damping path. */
-typedef struct { lv_obj_t *obj; bool visible, active; } overlay_fade_t;
+/* Drawer and sheets retain position on reversal. */
+typedef struct {
+    lv_obj_t *obj;
+    bool visible, active;
+    int32_t level;
+} overlay_fade_t;
 static overlay_fade_t s_overlay_fades[7];
 static lv_obj_t *s_overlay_guard, *s_held_nav;
 static int32_t s_hold_progress;
 static lv_obj_t *s_motion_preview;
-static lv_point_t s_detail_entry;
+static int32_t s_detail_travel;
 
 static void motion_preview_cb(lv_event_t *e)
 {
@@ -786,13 +914,16 @@ static void overlay_guard_sync(void)
 static void overlay_exec(void *var, int32_t value)
 {
     overlay_fade_t *fade = var;
-    lv_obj_set_style_opa(fade->obj, (lv_opa_t)value, 0);
-    lv_obj_t *panel = fade->obj == s_ui.detail_mask ? s_ui.detail_card : fade->obj;
-    int32_t offset = (LV_OPA_COVER - value) * UK_S4 / LV_OPA_COVER;
+    fade->level = value;
     if (fade->obj == s_ui.detail_mask) {
-        lv_obj_set_style_translate_x(panel, s_detail_entry.x*(LV_OPA_COVER-value)/LV_OPA_COVER, 0);
-        lv_obj_set_style_translate_y(panel, s_detail_entry.y*(LV_OPA_COVER-value)/LV_OPA_COVER, 0);
-    } else lv_obj_set_style_translate_y(panel, offset, 0);
+        /* Fade only the backdrop so the list never shows through the drawer text. */
+        int32_t remaining = LV_OPA_COVER - value;
+        lv_obj_set_style_bg_opa(fade->obj, LV_OPA_80 * value / LV_OPA_COVER, 0);
+        lv_obj_set_style_translate_x(s_ui.detail_card, s_detail_travel * remaining / LV_OPA_COVER, 0);
+        return;
+    }
+    int32_t offset = (LV_OPA_COVER - value) * lv_display_get_vertical_resolution(NULL) / LV_OPA_COVER;
+    lv_obj_set_style_translate_y(fade->obj, offset, 0);
 }
 
 static void overlay_finish(overlay_fade_t *fade)
@@ -812,6 +943,19 @@ static void overlay_deleted(lv_event_t *e)
     memset(fade, 0, sizeof *fade);
 }
 
+static int32_t sheet_path(const lv_anim_t *a)
+{
+    if (a->act_time >= a->duration) return a->end_value;
+    /* LUMEN carousel on entry and smooth on exit. The target step supplies r*z*w. */
+    bool opening = a->end_value > a->start_value;
+    float w = 6.2831853f * (opening ? 2.6f : 2.2f);
+    float z = opening ? .78f : 1.f;
+    float velocity = (opening ? 1.f : .6f) * z * w / 1000.f;
+    float p = uk_spring_value(0, velocity, 1,
+        uk_spring_response_for(a->act_time, 1000, w, z), &velocity);
+    return a->start_value + lroundf((a->end_value - a->start_value) * p);
+}
+
 static void overlay_target(lv_obj_t *obj, bool visible)
 {
     if (!obj) return;
@@ -822,13 +966,13 @@ static void overlay_target(lv_obj_t *obj, bool visible)
         if (!fade) return;
         fade->obj = obj;
         fade->visible = !lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_set_style_opa(obj, fade->visible ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+        overlay_exec(fade, fade->visible ? LV_OPA_COVER : LV_OPA_TRANSP);
         lv_obj_add_event_cb(obj, overlay_deleted, LV_EVENT_DELETE, fade);
     }
     if (fade->visible == visible) return;
     fade->visible = visible;
     lv_anim_delete(fade, overlay_exec);
-    lv_opa_t from = lv_obj_get_style_opa(obj, 0);
+    int32_t from = fade->level;
     lv_opa_t to = visible ? LV_OPA_COVER : LV_OPA_TRANSP;
     if (motion_reduced() || from == to || !lv_obj_is_visible(lv_obj_get_parent(obj))) {
         overlay_finish(fade);
@@ -840,8 +984,11 @@ static void overlay_target(lv_obj_t *obj, bool visible)
     lv_anim_init(&anim);
     lv_anim_set_var(&anim, fade);
     lv_anim_set_values(&anim, from, to);
-    lv_anim_set_duration(&anim, UK_REVEAL_MS);
-    lv_anim_set_path_cb(&anim, uk_anim_path_damped);
+    lv_anim_set_duration(&anim, UK_SLIDE_MS);
+    if (obj == s_ui.detail_mask) {
+        lv_anim_set_bezier3_param(&anim, LV_BEZIER_VAL_FLOAT(.2), 0, 0, LV_BEZIER_VAL_MAX);
+        lv_anim_set_path_cb(&anim, lv_anim_path_custom_bezier3);
+    } else lv_anim_set_path_cb(&anim, sheet_path);
     lv_anim_set_exec_cb(&anim, overlay_exec);
     lv_anim_set_completed_cb(&anim, overlay_done);
     if (!lv_anim_start(&anim)) overlay_finish(fade);
@@ -1201,16 +1348,25 @@ static void nav_hold_step(void *button, int32_t progress)
     lv_obj_invalidate(button);
 }
 
+static void nav_rebound(void *icon, int32_t ms)
+{
+    float velocity;
+    int32_t dy = ms == 240 || motion_reduced() ? 0 : lroundf(uk_spring_value(UK_S1, 0, 0,
+        uk_spring_response_for(ms, 1000, 6.2831853f * 6, .45f), &velocity));
+    lv_obj_set_style_translate_y(icon, dy, 0);
+}
+
 static void nav_hold_cb(lv_event_t *e)
 {
     lv_obj_t *button = lv_event_get_current_target(e);
+    lv_obj_t *icon = s_ui.nav_icon[(intptr_t)lv_event_get_user_data(e)];
     lv_event_code_t code = lv_event_get_code(e);
     if (code == LV_EVENT_DRAW_POST) {
         if (s_held_nav != button || motion_reduced() || !s_hold_progress) return;
         lv_area_t box;
         lv_obj_get_content_coords(button, &box);
         int center = (box.x1+box.x2)/2;
-        int half = lv_area_get_width(&box) * s_hold_progress / 240;
+        int half = (lv_area_get_width(&box)-1) * s_hold_progress / 200;
         box.x1 = center-half;
         box.x2 = center+half;
         box.y1 = box.y2-1;
@@ -1219,20 +1375,31 @@ static void nav_hold_cb(lv_event_t *e)
         d.bg_color = uk_c(UK_BLUE_TXT);
         lv_draw_rect(lv_event_get_layer(e), &d, &box);
     } else if (code == LV_EVENT_PRESSED && !motion_reduced()) {
+        lv_anim_delete(icon, nav_rebound);
+        nav_rebound(icon, 0);
         s_held_nav = button;
         s_hold_progress = 0;
         lv_anim_t a;
         lv_anim_init(&a);
         lv_anim_set_var(&a, button);
         lv_anim_set_values(&a, 0, 100);
-        lv_anim_set_delay(&a, 140);
-        lv_anim_set_duration(&a, 420);
+        lv_anim_set_delay(&a, 84);
+        lv_anim_set_duration(&a, 476);
+        lv_anim_set_bezier3_param(&a, LV_BEZIER_VAL_FLOAT(.2), 0, 0, LV_BEZIER_VAL_MAX);
+        lv_anim_set_path_cb(&a, lv_anim_path_custom_bezier3);
         lv_anim_set_exec_cb(&a, nav_hold_step);
         lv_anim_start(&a);
     } else if ((code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) && s_held_nav == button) {
         lv_anim_delete(button, nav_hold_step);
         s_held_nav = NULL;
         nav_hold_step(button, 0);
+        lv_anim_t a;
+        lv_anim_init(&a);
+        lv_anim_set_var(&a, icon);
+        lv_anim_set_values(&a, 0, 240);
+        lv_anim_set_duration(&a, 240);
+        lv_anim_set_exec_cb(&a, nav_rebound);
+        if (motion_reduced() || !lv_anim_start(&a)) nav_rebound(icon, 240);
     }
 }
 
@@ -1254,7 +1421,7 @@ static void build_rail(lv_obj_t *rail)
         /* A press acknowledges input immediately without moving the dock. */
         lv_obj_set_style_bg_color(b, uk_c(UK_NAV_SEL), LV_STATE_PRESSED);
         lv_obj_set_style_border_opa(b, UK_FOCUS_RING_OPA, LV_STATE_PRESSED);
-        lv_obj_add_event_cb(b, nav_hold_cb, LV_EVENT_ALL, NULL);
+        lv_obj_add_event_cb(b, nav_hold_cb, LV_EVENT_ALL, (void *)(intptr_t)i);
         s_ui.nav[i] = b;
         s_ui.nav_mark[i] = icon_px(b, UK_S5, UK_S1, 1);
         lv_obj_add_flag(s_ui.nav_mark[i], LV_OBJ_FLAG_IGNORE_LAYOUT);
@@ -1766,8 +1933,6 @@ static void entity_open_row(uk_row_t *row)
     /* 先把行上的内容整段抄走：page_motion_settle() 可能同步跑 refresh()，
        rows_sync() 会删掉当前行，之后再读 row 就是已释放内存。
        不能用定长 snprintf——长名字会在 UTF-8 中间截断，屏上出现乱码。 */
-    lv_area_t source;
-    lv_obj_get_coords(row->row, &source);
     const char *p1 = lv_label_get_text(row->name1);
     const char *p2 = lv_label_get_text(row->name2);
     const char *pv = lv_label_get_text(row->val);
@@ -1844,13 +2009,14 @@ static void entity_open_row(uk_row_t *row)
     lv_obj_set_style_pad_bottom(s_ui.detail_mask, screen.y2 - workspace.y2, 0);
     lv_obj_set_style_pad_left(s_ui.detail_mask, workspace.x1 - screen.x1, 0);
     lv_obj_set_style_pad_right(s_ui.detail_mask, screen.x2 - workspace.x2, 0);
-    int32_t w = lv_obj_get_content_width(s_ui.detail_mask);
+    int32_t w = lv_area_get_width(&workspace);
     bool wide = w >= UK_DETAIL_WIDTH + UK_LIST_MIN_WIDTH;
     lv_obj_set_width(s_ui.detail_card, wide ? UK_DETAIL_WIDTH : LV_PCT(100));
     lv_obj_set_flex_align(s_ui.detail_mask, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
-    int32_t dest_x = wide ? workspace.x2-UK_DETAIL_WIDTH/2 : (workspace.x1+workspace.x2)/2;
-    s_detail_entry.x = LV_CLAMP(-UK_S6, ((source.x1+source.x2)/2-dest_x)/6, UK_S6);
-    s_detail_entry.y = LV_CLAMP(-UK_S6, (source.y1+source.y2-workspace.y1-workspace.y2)/12, UK_S6);
+    if (lv_obj_has_flag(s_ui.detail_mask, LV_OBJ_FLAG_HIDDEN)) {
+        /* Hold the same off-screen endpoint through reversals, even when another row opens. */
+        s_detail_travel = (wide ? UK_DETAIL_WIDTH : w) + screen.x2 - workspace.x2;
+    }
     overlay_target(s_ui.detail_mask, true);
     lv_obj_scroll_to_y(uk_card_body(s_ui.detail_card), 0, LV_ANIM_OFF);
 }
@@ -3192,6 +3358,14 @@ static void field_focus(lv_obj_t *box, bool on)
 
 static lv_obj_t *s_scan_spinner;
 
+static void scan_spin(void *obj, int32_t ms)
+{
+    float t = ms * .001f;
+    int start = (int)(t * 324) % 360;
+    int sweep = lroundf((2.9f - 1.6f * cosf(6.2831853f * .7f * t)) * 57.29578f);
+    lv_arc_set_angles(obj, start, start + sweep);
+}
+
 static void wifi_scan_spinner(bool scanning)
 {
     if (!scanning || motion_reduced()) {
@@ -3205,6 +3379,15 @@ static void wifi_scan_spinner(bool scanning)
     if (s_scan_spinner) return;
     s_scan_spinner = lv_spinner_create(s_ui.wifi_list_hint);
     if (!s_scan_spinner) return;
+    lv_anim_delete(s_scan_spinner, NULL);
+    lv_anim_t spin;
+    lv_anim_init(&spin);
+    lv_anim_set_var(&spin, s_scan_spinner);
+    lv_anim_set_values(&spin, 0, 10000);
+    lv_anim_set_duration(&spin, 10000);
+    lv_anim_set_repeat_count(&spin, LV_ANIM_REPEAT_INFINITE);
+    lv_anim_set_exec_cb(&spin, scan_spin);
+    if (!lv_anim_start(&spin)) scan_spin(s_scan_spinner, 0);
     lv_obj_remove_flag(s_scan_spinner, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_size(s_scan_spinner, 12, 12);
     lv_obj_set_style_pad_all(s_scan_spinner, 0, 0);
@@ -4054,8 +4237,9 @@ static void pair_refresh(void)
 
 static void hint_wobble(void *label, int32_t phase)
 {
-    float t = phase / 100.f;
-    int32_t x = (int32_t)lroundf(UK_S2 * (1.f-t) * sinf(t*12.56637f));
+    float velocity;
+    int32_t x = phase == 100 ? 0 : lroundf(uk_spring_value(0, .52f, 0,
+        uk_spring_response_for(phase * 3.2f, 1000, 6.2831853f * 9, .22f), &velocity));
     lv_obj_set_style_translate_x(label, x, 0);
 }
 
@@ -4082,7 +4266,7 @@ static void pair_pad_cb(lv_event_t *e)
                 lv_anim_set_var(&a, s_ui.pair_code_sub);
                 lv_anim_set_values(&a, 0, 100);
                 lv_anim_set_exec_cb(&a, hint_wobble);
-                lv_anim_set_duration(&a, UK_REVEAL_MS);
+                lv_anim_set_duration(&a, 320);
                 if (!lv_anim_start(&a)) hint_wobble(s_ui.pair_code_sub, 100);
             }
         } else {
@@ -4497,7 +4681,8 @@ static void temp_blk_fill(int i)
     temp_blk_t *b = &s_ui.temp_blk[i];
     const bool on = overview_live(&s_st,"temps");
     const uint32_t color = on ? uk_temp_color(g->max_c) : UK_T3;
-    if (strcmp(b->dev ? b->dev : "", g->dev)) {
+    bool same_device = b->dev && !strcmp(b->dev, g->dev);
+    if (!same_device) {
         char *dev = uk_alloc(strlen(g->dev) + 1);
         if (!dev) return;
         strcpy(dev, g->dev);
@@ -4508,7 +4693,9 @@ static void temp_blk_fill(int i)
     if (strcmp(lv_label_get_text(b->name), g->name)) s_p4_n = -1;
     set_txt(b->name, "%s", g->name);
     lv_obj_set_style_text_color(b->name, uk_c(on ? UK_T1 : UK_T3), 0);
-    (on ? set_num : set_txt)(b->vmax, "%.1f", g->max_c);
+    char maximum[48];
+    snprintf(maximum, sizeof maximum, "%.1f", g->max_c);
+    uk_number_set_live(b->vmax, NULL, maximum, NULL, on && same_device);
     lv_obj_set_style_text_color(b->vmax, uk_c(color), 0);
     lv_obj_set_style_bg_color(b->led, uk_c(color), 0);
     dot_glow(b->led, color, on ? UK_GLOW_OPA : 0);
@@ -4516,7 +4703,7 @@ static void temp_blk_fill(int i)
     /* Equal lengths mean equal temperatures; full scale is the high reference. */
     if (b->bar) {
         lv_bar_set_range(b->bar, 0, (int32_t)UK_TEMP_DANGER * UK_METER_SCALE);
-        uk_meter_set(b->bar, (int32_t)lroundf(fminf(UK_TEMP_DANGER, fmaxf(0, g->max_c)) * UK_METER_SCALE), on);
+        uk_meter_set_live(b->bar, (int32_t)lroundf(fminf(UK_TEMP_DANGER, fmaxf(0, g->max_c)) * UK_METER_SCALE), on && same_device);
         lv_obj_set_style_bg_color(b->bar, uk_c(on ? color : UK_OFF), LV_PART_INDICATOR);
     }
 
@@ -4531,13 +4718,14 @@ static void temp_blk_fill(int i)
         if (k >= b->made) temp_ch_build(b, k);
         temp_ch_t *ch = &b->channels[k];
         const char *name = t->ch[0] ? t->ch : "温度";
-        if (strcmp(lv_label_get_text(ch->name), name)) s_p4_n = -1;
+        bool same_channel = !strcmp(lv_label_get_text(ch->name), name);
+        if (!same_channel) s_p4_n = -1;
         set_txt(ch->name, "%s", name);
         /* 数值盒是 SIZE_CONTENT；位数变了会挤窄设备名，可能多折一行改块高。 */
         char vbuf[16];
         int vlen = snprintf(vbuf, sizeof vbuf, "%.1f", t->c);
         if (vlen != ch->val_len) { ch->val_len = vlen; s_p4_n = -1; }
-        (on ? set_num : set_txt)(ch->val, "%s", vbuf);
+        uk_number_set_live(ch->val, NULL, vbuf, NULL, on && same_device && same_channel);
         lv_obj_set_style_text_color(ch->val, uk_c(on ? uk_temp_color(t->c) : UK_T3), 0);
         show(ch->line, true);
     }
@@ -5232,7 +5420,7 @@ static slew_display_t s_cpu_display;
 static slew_display_t s_rx_display = { .capped = true, .band = 10 };
 static slew_display_t s_tx_display = { .capped = true, .band = 10 };
 
-/* Limit only the shown value; the five-second window and its trajectory stay intact. */
+/* Limit the displayed trajectory independently of the source averages. */
 static void slew_display(slew_display_t *display, readout_motion_t *input, uint32_t now, bool reset)
 {
     double goal = input->value;
@@ -5240,7 +5428,7 @@ static void slew_display(slew_display_t *display, readout_motion_t *input, uint3
         display->value = goal;
         if (display->capped) display->band = 10;
     } else {
-        double rate = 0.6; /* CPU percentage points per second */
+        double rate = 8.0; /* CPU percentage points per second */
         if (display->capped) {
             double magnitude = fmax(goal, display->value); /* KB/s before unit formatting */
             while (magnitude >= 10 * display->band) display->band *= 10;
@@ -5254,12 +5442,17 @@ static void slew_display(slew_display_t *display, readout_motion_t *input, uint3
     display->tick = now;
 }
 
-static void readout_units(void)
+static float s_shown_cpu, s_shown_rx, s_shown_tx;
+
+#ifdef FNOS_UI_TESTING
+uint32_t fnos_ui_readout_trajectory(double *cpu, double *rx, double *tx)
 {
-    s_rx_scale=rate_scale(s_rx_display.value,s_rx_scale);
-    s_tx_scale=rate_scale(s_tx_display.value,s_tx_scale);
-    s_sum_scale=rate_scale(s_rx_display.value+s_tx_display.value,s_sum_scale);
+    *cpu = s_cpu_display.value;
+    *rx = s_rx_display.value;
+    *tx = s_tx_display.value;
+    return s_cpu_display.tick;
 }
+#endif
 
 static void read_ui_snapshot(void)
 {
@@ -5275,23 +5468,37 @@ static void read_ui_snapshot(void)
     slew_display(&s_cpu_display, &s_cpu_readout, now, reset_cpu);
     slew_display(&s_rx_display, &s_rx_readout, now, reset_rx);
     slew_display(&s_tx_display, &s_tx_readout, now, reset_tx);
-    readout_units();
+    /* Sample the moving trajectory once per S3 cycle, including units and totals. */
+    bool publish = uk_number_live_sample(now);
+    if (publish || reset_cpu || s_cpu_readout.reduced) s_shown_cpu = s_cpu_display.value;
+    if (publish || reset_rx || reset_tx || s_rx_readout.reduced) {
+        s_shown_rx = s_rx_display.value;
+        s_shown_tx = s_tx_display.value;
+        s_rx_scale = rate_scale(s_shown_rx, s_rx_scale);
+        s_tx_scale = rate_scale(s_shown_tx, s_tx_scale);
+        s_sum_scale = rate_scale(s_shown_rx + s_shown_tx, s_sum_scale);
+    }
 }
 
 static void present_cpu(bool readable)
 {
     overview_resource_t *r = &s_ui.overview_resource[0];
-    float pct = s_cpu_display.value;
+    float pct = s_shown_cpu;
     char value[24];
     snprintf(value, sizeof value, "%.1f", pct);
-    uk_number_set_reading(r->value, r->unit, readable ? value : "--", readable ? "%" : "", false);
-    uk_meter_set(r->gauge, readable ? lroundf(fminf(100, fmaxf(0, pct)) * UK_METER_SCALE) : 0, false);
+    uk_number_set_live(r->value, r->unit, readable ? value : "--", readable ? "%" : "",
+                       s_cpu_readout.last_ms && s_cpu_readout.span);
+    uk_meter_set_live(r->gauge, readable ? lroundf(fminf(100, fmaxf(0, pct)) * UK_METER_SCALE) : 0,
+                 s_cpu_readout.last_ms && s_cpu_readout.span);
 }
 
 static void present_rates(int page, bool readable)
 {
-    const float rates[] = {s_tx_display.value, s_rx_display.value, s_tx_display.value + s_rx_display.value};
+    const float rates[] = {s_shown_tx, s_shown_rx, s_shown_tx + s_shown_rx};
     const unsigned scales[] = {s_tx_scale, s_rx_scale, s_sum_scale};
+    const bool tx_live = s_tx_readout.last_ms && s_tx_readout.span;
+    const bool rx_live = s_rx_readout.last_ms && s_rx_readout.span;
+    const bool live[] = {tx_live, rx_live, tx_live || rx_live};
     for (unsigned i = 0; i < (page == 0 ? 2U : 3U); i++) {
         char buf[32];
         fmt_readout_rate(buf, sizeof buf, rates[i], scales[i]);
@@ -5310,7 +5517,7 @@ static void present_rates(int page, bool readable)
         }
         const char *v, *u;
         rate_split(buf, &v, &u);
-        uk_number_set_reading(value, unit, readable ? v : "--", readable ? u : "", false);
+        uk_number_set_live(value, unit, readable ? v : "--", readable ? u : "", live[i]);
     }
 }
 
@@ -5327,15 +5534,12 @@ static void readout_frame(uint32_t now)
     if (s_page == 0 && s_cpu_readout.moving) {
         readout_advance(&s_cpu_readout, now);
         slew_display(&s_cpu_display, &s_cpu_readout, now, false);
-        present_cpu(true);
     }
     if ((s_page == 0 || s_page == 2) && (s_rx_readout.moving || s_tx_readout.moving)) {
         readout_advance(&s_rx_readout, now);
         slew_display(&s_rx_display, &s_rx_readout, now, false);
         readout_advance(&s_tx_readout, now);
         slew_display(&s_tx_display, &s_tx_readout, now, false);
-        readout_units();
-        present_rates(s_page, true);
     }
     disk_rates_frame(now);
 }
@@ -5498,8 +5702,8 @@ static void overview_refresh(const fnos_status_t *st)
         if (i == 0) present_cpu(readable);
         else {
             if (readable) snprintf(b,sizeof b,"%.1f",pct);
-            uk_number_set_reading(r->value,r->unit,readable ? b : "--",readable ? "%" : "",live);
-            uk_meter_set(r->gauge, readable ? (int32_t)lroundf(fminf(100, fmaxf(0, pct)) * UK_METER_SCALE) : 0, live);
+            uk_number_set_live(r->value, r->unit, readable ? b : "--", readable ? "%" : "", live);
+            uk_meter_set_live(r->gauge, readable ? (int32_t)lroundf(fminf(100, fmaxf(0, pct)) * UK_METER_SCALE) : 0, live);
         }
         if (!readable) (live ? set_num : set_txt)(r->meta, "%s", st->ever_ok && state ? mod_status_cn(state) : "等待数据");
         else if (i == 0) (live ? set_num : set_txt)(r->meta, "%d 核 · 负载 %.2f · 队列 %d", st->cpu.cores, st->cpu.load1, st->cpu.runq);
@@ -5583,7 +5787,7 @@ static void overview_refresh(const fnos_status_t *st)
        差额单独显示，避免「已用/总量」和每个卷的百分比各说一套。 */
     const double usable = used + free_gb;
     const double reserved = total - used - free_gb > 0.2 ? total - used - free_gb : 0;
-    const int32_t capacity_pct = usable > 0 ? gauge_value(used / usable * 100.0 + 0.5) : 0;
+    const float capacity_pct = usable > 0 ? gauge_value(used / usable * 100.0) : 0;
     for (int i = 0; i < st->nraid; i++) if (st->raid[i].ok) healthy_raid++;
     const bool raid_readable = overview_readable(st, "raid");
     const bool raid_live = raid_readable && overview_live(st, "raid");
@@ -5613,7 +5817,7 @@ static void overview_refresh(const fnos_status_t *st)
     if (storage) fmt_cap(b, sizeof b, used);
     else snprintf(b, sizeof b, "--");
     rate_split(b, &capacity_value, &capacity_unit);
-    uk_number_set_reading(s_ui.capacity, s_ui.capacity_unit, capacity_value, capacity_unit, storage_live);
+    uk_number_set_live(s_ui.capacity, s_ui.capacity_unit, capacity_value, capacity_unit, storage_live);
     show(s_ui.capacity, storage);
     show(s_ui.capacity_unit, storage);
     overview_style_color(s_ui.capacity, LV_STYLE_TEXT_COLOR, uk_c(storage_live ? UK_T1 : UK_T3), 0);
@@ -5633,7 +5837,7 @@ static void overview_refresh(const fnos_status_t *st)
         else set_txt(uk_card_note(s_ui.overview_volume_card), "%s", "");
     }
     show(s_ui.capacity_bar, storage);
-    uk_meter_set(s_ui.capacity_bar, capacity_pct * UK_METER_SCALE, storage_live);
+    uk_meter_set_live(s_ui.capacity_bar, lroundf(capacity_pct * UK_METER_SCALE), storage_live);
     overview_style_color(s_ui.capacity_bar, LV_STYLE_BG_COLOR,
                          uk_c(storage_live && usable > 0 ? uk_pct_color(used / usable * 100.0) : UK_OFF),
                          LV_PART_INDICATOR);
@@ -5688,10 +5892,12 @@ static void overview_refresh(const fnos_status_t *st)
             lv_obj_set_height(row->bar, UK_BAR_H);
         }
         const fnos_vol_t *vol = &st->vols[pick];
+        bool same_volume = storage_live && vol->total_gb > 0 && !strcmp(lv_label_get_text(row->name), vol->mnt);
         set_txt(row->name, "%s", vol->mnt);
-        (storage_live ? set_num : set_txt)(row->value, vol->total_gb > 0 ? "%.0f%%" : "--", vol->pct);
+        snprintf(c1, sizeof c1, vol->total_gb > 0 ? "%.0f%%" : "--", vol->pct);
+        uk_number_set_live(row->value, NULL, c1, NULL, same_volume);
         show(row->bar, vol->total_gb > 0);
-        uk_meter_set(row->bar, gauge_value(vol->pct) * UK_METER_SCALE, storage_live);
+        uk_meter_set_live(row->bar, lroundf(gauge_value(vol->pct) * UK_METER_SCALE), same_volume);
         overview_style_color(row->bar, LV_STYLE_BG_COLOR, uk_c(storage_live ? uk_pct_color(vol->pct) : UK_OFF), LV_PART_INDICATOR);
         overview_style_color(row->value, LV_STYLE_TEXT_COLOR, uk_c(storage_live ? UK_T1 : UK_T3), 0);
         not_clickable(row->box);
@@ -6029,8 +6235,9 @@ static void refresh_p0(const fnos_status_t *st, const health_summary_t *health)
         show(s_ui.overview_note, temp_note);
         /* 首页"最热温度"磁贴：与上面同一次扫描，值按温度上色，点进去看全部通道。 */
         if (have) {
-            (old_temp ? set_txt : set_num)(s_ui.home_temp_value, "%.1f", hottest);
-            set_txt(s_ui.home_temp_unit, "°C");
+            snprintf(b, sizeof b, "%.1f", hottest);
+            uk_number_set_live(s_ui.home_temp_value, s_ui.home_temp_unit, b, "°C",
+                               temp.live && !strcmp(sensor, lv_label_get_text(s_ui.home_temp_name)));
             set_txt(s_ui.home_temp_name, "%s", sensor);
             /* 读数与圆点同一严重度：P3 摘要行、P4 大字都用 uk_temp_color，
                首页只有圆点变色会让同一个温度在两页显示成两种颜色。 */
@@ -6090,14 +6297,14 @@ static void refresh_p1(const fnos_status_t *st, const health_summary_t *health)
         if (readable && st->nvols) fmt_cap(b, sizeof b, capacities[i]);
         else snprintf(b, sizeof b, "-");
         rate_split(b, &value, &unit);
-        uk_number_set_reading(s_ui.storage_value[i], s_ui.storage_unit[i], value, unit, live);
+        uk_number_set_live(s_ui.storage_value[i], s_ui.storage_unit[i], value, unit, live);
         lv_obj_set_style_text_color(s_ui.storage_value[i], uk_c(live ? UK_T1 : UK_T3), 0);
     }
     /* P1 的容量条与上面的三栏数字同源：一眼看出"还剩多少"。 */
     if (s_ui.storage_bar) {
         /* 与卷行、采集端的 df Use% 同一分母：保留块不算已用，也不算可用。 */
-        int32_t pct = (readable && st->nvols && usable > 0) ? gauge_value(used / usable * 100.0 + 0.5) : 0;
-        uk_meter_set(s_ui.storage_bar, LV_MAX(0,pct) * UK_METER_SCALE, live);
+        float pct = (readable && st->nvols && usable > 0) ? gauge_value(used / usable * 100.0) : 0;
+        uk_meter_set_live(s_ui.storage_bar, lroundf(LV_MAX(0,pct) * UK_METER_SCALE), live);
         lv_obj_set_style_bg_color(s_ui.storage_bar,
                                   uk_c(live && usable > 0 ? uk_pct_color(used / usable * 100.0) : UK_OFF),
                                   LV_PART_INDICATOR);
@@ -6292,7 +6499,12 @@ static void refresh_p2(const fnos_status_t *st, const health_summary_t *health)
         fnos_data_diag(&diag);
         if (diag.ok_count || diag.fail_count) snprintf(sb,sizeof sb,"P95 %d ms · 最近至多 64 次",diag.p95_ms);
         else snprintf(sb,sizeof sb,"P95 等待采样");
-        uk_kpi_set(s_ui.kpi2[3], v, u, sb, -1, true);
+        uk_kpi_t *latency = s_ui.kpi2[3];
+        if (latency) {
+            uk_number_set_live(latency->val, latency->unit, v, u, st->online);
+            set_txt(latency->sub, "%s", sb);
+            show(latency->bar, false);
+        }
     }
 
     /* Both lines share a scale. Peaks use the original window, independently
@@ -6564,12 +6776,20 @@ static void refresh_p4(const fnos_status_t *st, const health_summary_t *health)
         /* The current hottest reading shares severity with its dot and device bar. */
         const uint32_t hc = temps_live ? uk_temp_color(h->c) : UK_T3;
         lv_obj_set_style_text_color(s_ui.temp_hero, uk_c(hc), 0);
-        (temps_live ? set_num : set_txt)(s_ui.temp_hero, "%.1f", h->c);
-        set_txt(s_ui.temp_hero_unit, "°C");
+        char reading[48];
+        snprintf(reading, sizeof reading, "%.1f", h->c);
+        const char *note = lv_label_get_text(s_ui.temp_note);
+        const char prefix[] = "最热 ";
+        const char *sep = h->ch[0] ? " · " : "";
+        size_t name_end = sizeof prefix - 1 + strlen(hn);
+        bool same_sensor = !strncmp(note, prefix, sizeof prefix - 1) &&
+            !strncmp(note + sizeof prefix - 1, hn, strlen(hn)) &&
+            !strncmp(note + name_end, sep, strlen(sep)) &&
+            !strcmp(note + name_end + strlen(sep), h->ch);
+        uk_number_set_live(s_ui.temp_hero, s_ui.temp_hero_unit, reading, "°C", temps_live && same_sensor);
         lv_obj_set_style_bg_color(s_ui.temp_hero_dot, uk_c(hc), 0);
         dot_glow(s_ui.temp_hero_dot, hc, temps_live ? UK_GLOW_OPA : 0);
-        if (h->ch[0]) set_txt(s_ui.temp_note, "%s最热 %s · %s", temps_live ? "" : "旧值 · ", hn, h->ch);
-        else          set_txt(s_ui.temp_note, "%s最热 %s", temps_live ? "" : "旧值 · ", hn);
+        set_txt(s_ui.temp_note, "%s%s%s%s%s", temps_live ? "" : "旧值 · ", prefix, hn, sep, h->ch);
         set_txt(s_ui.temp_note2, "%d 路 · ≥%.0f°C 关注 %d · ≥%.0f°C 高温 %d",
                 st->ntemps, (double)UK_TEMP_WARM, warn, (double)UK_TEMP_DANGER, danger);
     }
@@ -7485,12 +7705,11 @@ void fnos_ui_dump_card_map(void)
 }
 #endif /* FNOS_UI_TESTING */
 
-/* A native clip reveals stationary page content. Only the traversed edge needs
-   repainting; completion still repaints the full viewport with current data. */
+/* Touch drags repaint the exposed strip. A navigation slide moves both clipped pages. */
 static struct {
     int from, to, direction;
     int32_t offset, start, end, width, press_offset;
-    bool active, tracking, dragging, swallow_click;
+    bool active, tracking, dragging, swallow_click, slide;
     lv_point_t press, last;
     uint32_t last_tick;
     int32_t velocity;
@@ -7611,6 +7830,30 @@ static void refresh_soon(void)
     if (t) { lv_timer_resume(t); lv_timer_ready(t); }
 }
 
+static void slide_edge(lv_event_t *e)
+{
+    if (!s_motion.active || !s_motion.slide) return;
+    int width = s_motion.width;
+    int split = s_motion.direction > 0 ? width-s_motion.painted : s_motion.painted;
+    if (split <= 0 || split >= width) return;
+    lv_area_t shade;
+    lv_obj_get_content_coords(s_ui.viewport, &shade);
+    shade.x2 = shade.x1 + split - 1;
+    lv_draw_rect_dsc_t d;
+    lv_draw_rect_dsc_init(&d);
+    d.bg_color = lv_color_black();
+    d.bg_opa = 191 * (width-split) / width;
+    lv_layer_t *layer = lv_event_get_layer(e);
+    lv_draw_rect(layer, &d, &shade);
+    lv_draw_line_dsc_t line;
+    lv_draw_line_dsc_init(&line);
+    line.color = uk_c(UK_T1);
+    line.dash_width = line.dash_gap = 2;
+    line.p1 = (lv_point_precise_t){shade.x2, shade.y1 + (split & 1)};
+    line.p2 = (lv_point_precise_t){shade.x2, shade.y2};
+    lv_draw_line(layer, &line);
+}
+
 static void motion_paint(void)
 {
     int32_t travel = LV_CLAMP(0, -s_motion.offset * s_motion.direction, s_motion.width);
@@ -7661,10 +7904,12 @@ static void motion_paint(void)
     int32_t from_left = s_motion.direction > 0 ? 0 : travel;
     lv_obj_set_size(from_clip, s_motion.width - travel, height);
     lv_obj_set_pos(from_clip, from_left, 0);
-    lv_obj_set_pos(from, -from_left, 0);
+    /* The right-hand page rides the seam. The left-hand page travels 40/128 of its width. */
+    int parallax = (s_motion.direction > 0 ? travel : s_motion.width-travel) * 40 / 128;
+    lv_obj_set_pos(from, s_motion.slide ? (s_motion.direction > 0 ? -parallax : 0) : -from_left, 0);
     lv_obj_set_size(to_clip, travel, height);
     lv_obj_set_pos(to_clip, left, 0);
-    lv_obj_set_pos(to, -left, 0);
+    lv_obj_set_pos(to, s_motion.slide ? (s_motion.direction > 0 ? 0 : -parallax) : -left, 0);
     if (fixed_pages) {
         lv_obj_enable_style_refresh(true);
         s_motion_clip_resize = true;
@@ -7680,7 +7925,8 @@ static void motion_paint(void)
     lv_display_enable_invalidation(display, true);
     s_motion.painted = travel;
 
-    if (previous != travel) {
+    if (s_motion.slide) lv_obj_invalidate(s_ui.viewport);
+    else if (previous != travel) {
         lv_area_t area;
         lv_obj_get_content_coords(s_ui.viewport, &area);
         int32_t lo = LV_MIN(previous, travel), hi = LV_MAX(previous, travel);
@@ -7703,6 +7949,12 @@ static void motion_refresh_cb(lv_event_t *e)
 static void motion_exec(void *unused, int32_t value)
 {
     (void)unused;
+    if (s_motion.slide) {
+        int32_t t = lv_cubic_bezier(value * LV_BEZIER_VAL_MAX / 1024, LV_BEZIER_VAL_FLOAT(.2), 0, 0, LV_BEZIER_VAL_MAX);
+        s_motion.offset = s_motion.start + (s_motion.end - s_motion.start) * t / LV_BEZIER_VAL_MAX;
+        refresh_soon();
+        return;
+    }
     float velocity;
     uk_spring_response_t response = uk_spring_response_for(
         (float)LV_CLAMP(0, value, 1024) * s_motion.duration / 1024.f,
@@ -7815,6 +8067,8 @@ static void page_motion_settle(void)
 
 void fnos_ui_motion_settle(void)
 {
+    if (s_boot_frame) lv_anim_delete(lv_layer_top(), boot_step);
+    if (s_ui.h_chip && lv_anim_delete(s_ui.h_chip, verdict_step)) verdict_step(s_ui.h_chip, 400);
     page_motion_settle();
     overlay_settle();
 }
@@ -7833,15 +8087,19 @@ static void motion_snap(bool commit)
     s_motion.end = commit ? -s_motion.direction * s_motion.width : 0;
     int32_t remaining = abs(s_motion.end - s_motion.start);
     if (!remaining) { motion_complete(); return; }
-    s_motion.duration = remaining * UK_MOTION_MS / s_motion.width;
-    if (s_motion.duration < UK_MOTION_MIN_MS) s_motion.duration = UK_MOTION_MIN_MS;
-    if (s_motion.duration > UK_MOTION_MS) s_motion.duration = UK_MOTION_MS;
-    s_motion.start_velocity = s_motion.velocity / 1000.f;
-    /* Bound release energy to avoid overshooting the selected page. */
-    float d = s_motion.start - s_motion.end;
-    float max_speed = UK_MOTION_DAMPING * fabsf(d) / s_motion.duration;
-    if (d * s_motion.start_velocity < 0 && fabsf(s_motion.start_velocity) > max_speed)
-        s_motion.start_velocity = -copysignf(max_speed, d);
+    if (s_motion.slide) {
+        s_motion.duration = LV_MAX(160, remaining * UK_SLIDE_MS / s_motion.width);
+    } else {
+        s_motion.duration = remaining * UK_MOTION_MS / s_motion.width;
+        if (s_motion.duration < UK_MOTION_MIN_MS) s_motion.duration = UK_MOTION_MIN_MS;
+        if (s_motion.duration > UK_MOTION_MS) s_motion.duration = UK_MOTION_MS;
+        s_motion.start_velocity = s_motion.velocity / 1000.f;
+        /* Bound release energy to avoid overshooting the selected page. */
+        float d = s_motion.start - s_motion.end;
+        float max_speed = UK_MOTION_DAMPING * fabsf(d) / s_motion.duration;
+        if (d * s_motion.start_velocity < 0 && fabsf(s_motion.start_velocity) > max_speed)
+            s_motion.start_velocity = -copysignf(max_speed, d);
+    }
 #ifdef CONFIG_FNOS_UI_PERF_BENCH
     fnos_perf_note_motion_start();   /* 手势动画的代数：落定只认这一代 */
 #endif
@@ -7864,13 +8122,14 @@ static void motion_snap(bool commit)
     }
 }
 
-static void motion_prepare(int from, int to, int direction)
+static void motion_prepare(int from, int to, int direction, bool slide)
 {
 #ifdef CONFIG_FNOS_UI_MOTION_STATS
     int64_t prepared_at = esp_timer_get_time();
     memset(&s_motion_stats, 0, sizeof(s_motion_stats));
     s_motion_stats.started = lv_tick_get();
 #endif
+    s_motion.slide = slide;
     s_motion.from = from; s_motion.to = to; s_motion.direction = direction;
     s_motion.width = lv_obj_get_content_width(s_ui.viewport);
     if (s_motion.width < 1) s_motion.width = lv_display_get_horizontal_resolution(NULL);
@@ -7972,7 +8231,7 @@ void fnos_ui_set_page(int idx)
     } else {
         int from = s_page;
         fnos_ui_motion_settle();
-        motion_prepare(from, idx, idx > from ? 1 : -1);
+        motion_prepare(from, idx, idx > from ? 1 : -1, true);
         motion_snap(true);
     }
     if (!s_motion.active) lv_obj_invalidate(s_ui.viewport);
@@ -8005,6 +8264,7 @@ static void motion_pointer_cb(lv_event_t *e)
     lv_event_code_t code = lv_event_get_code(e);
     if (code == LV_EVENT_PRESSED) {
         s_motion.swallow_click = false;
+        if (s_boot_frame) lv_anim_delete(lv_layer_top(), boot_step);
         if (overlay_busy() || s_pair_open || s_wifi_open || s_diagnostics ||
             (s_ui.detail_mask && !lv_obj_has_flag(s_ui.detail_mask, LV_OBJ_FLAG_HIDDEN))) return;
         lv_point_t point; lv_indev_get_point(indev, &point);
@@ -8046,7 +8306,7 @@ static void motion_tick(lv_timer_t *timer)
         if (abs(dx) < lock || abs(dx) < abs(dy) * 2) return;
         if (!s_motion.active) {
             int direction = dx < 0 ? 1 : -1;
-            motion_prepare(s_page, (s_page + direction + FNOS_UI_PAGE_COUNT) % FNOS_UI_PAGE_COUNT, direction);
+            motion_prepare(s_page, (s_page + direction + FNOS_UI_PAGE_COUNT) % FNOS_UI_PAGE_COUNT, direction, false);
         }
 
         s_motion.dragging = true;
@@ -8114,6 +8374,8 @@ static void motion_init(void)
         }
     }
     motion_poll_start();
+    lv_obj_add_event_cb(s_ui.viewport, slide_edge, LV_EVENT_DRAW_POST, NULL);
+    boot_start();
 }
 
 int fnos_ui_page(void)

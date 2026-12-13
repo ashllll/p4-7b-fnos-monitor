@@ -191,6 +191,14 @@ static bool start_periodic_timer(const esp_timer_create_args_t *args, uint64_t p
     return true;
 }
 
+static void start_backlight(void)
+{
+    const esp_timer_create_args_t night_args = { .callback = night_timer_cb, .name = "night" };
+    night_timer_cb(NULL);
+    if (!start_periodic_timer(&night_args, 60ULL * 1000 * 1000))
+        ESP_LOGE(TAG, "夜间背光不会自动更新：保留本次应用值");
+}
+
 static bool ui_build_locked(void)
 {
     for (int i = 0; i < 3; i++) {
@@ -203,6 +211,11 @@ static bool ui_build_locked(void)
             continue;
         }
         lv_display_set_tile_cnt(lv_display_get_default(), 1);
+        // 给面板留出像素响应时间，建树期间就让它扫描黑帧。
+        if (!lv_obj_get_child_count(lv_screen_active())) {
+            lv_obj_set_style_bg_color(lv_screen_active(), lv_color_black(), 0);
+            lv_refr_now(lv_display_get_default());
+        }
         fnos_ui_create();
         if (!fnos_ui_ready()) {
             bsp_display_unlock();
@@ -224,6 +237,7 @@ static bool ui_build_locked(void)
             ESP_LOGE(TAG, "VERIFY MODE timer allocation failed: no auto page");
 #endif
         bsp_display_unlock();
+        start_backlight();
         return true;
     }
     return false;
@@ -298,10 +312,7 @@ extern "C" void app_main(void)
             .mirror_y = 0,
         },
     };
-    if (bsp_display_start_with_config(&cfg)) {
-        bsp_display_backlight_on();               // 先点亮（这时是 100%）
-        bsp_display_brightness_set(APP_BL_PCT);   // 再压到配置值
-    } else {
+    if (!bsp_display_start_with_config(&cfg)) {
         /* 显示起不来就别再往下走了：LVGL 任务不存在，建 UI/持显示锁都没有意义。
            但要说清后果，别只留一句 failed（审计 M11）——这台板子现在是"没屏幕、
            也没数据采集"的状态，串口是唯一出口。 */
@@ -328,10 +339,6 @@ extern "C" void app_main(void)
     fnos_data_start();
     log_heap("polling");
 
-    const esp_timer_create_args_t night_args = { .callback = night_timer_cb, .name = "night" };
-    night_timer_cb(NULL);
-    if (!start_periodic_timer(&night_args, 60ULL * 1000 * 1000))
-        ESP_LOGE(TAG, "夜间背光不会自动更新：保留本次应用值");
 #if CONFIG_FNOS_HEAP_DEBUG
     const esp_timer_create_args_t heap_args = { .callback = heap_timer_cb, .name = "heap" };
     if (!start_periodic_timer(&heap_args, 10ULL * 1000 * 1000))

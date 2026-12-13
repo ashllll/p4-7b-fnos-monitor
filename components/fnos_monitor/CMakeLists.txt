@@ -16,6 +16,7 @@ set(PROJ_SRCS
     "ui_kit/uk.c"
     "ui_kit/uk_number.c"
     "ui_kit/uk_meter.c"
+    "ui_kit/third_party/lumen/lm_anim.c"
     "ui_kit/uk_motion_preview.c"
     "ui_kit/uk_spring.c"
     "ui_kit/uk_theme.c"

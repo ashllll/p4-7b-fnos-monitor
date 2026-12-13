@@ -171,7 +171,7 @@ echo "hardware inventory allocation failure and retry: PASS"
 
 # Native UI motion contracts: actual inputs, frozen telemetry and stable end frames.
 preview_run PREVIEW_NUMBERS=1 ./build/preview "$MATRIX/numbers"
-for mode in overlays boot-wifi reduced range narrow; do
+for mode in startup overlays boot-wifi reduced range narrow; do
   preview_run PREVIEW_DATA_MOTION="$mode" ./build/preview "$OUT_REAL/$mode"
   python3 ppm2png.py "$OUT_REAL/$mode"
   python3 motion_view.py "$OUT_REAL/$mode"

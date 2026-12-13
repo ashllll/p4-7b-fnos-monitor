@@ -17,29 +17,23 @@
 
 > 画面由源码通过真实 LVGL 在主机渲染，使用匿名夹具与合成读数；不是个人 NAS 快照或物理屏幕照片。这 15 个文件于 2026-11-02 用源码基线 `6ae531d` 渲染，可用于版面参考；此后读数动效（ADR-0014～0017）、温度分组与配网清单有更新，像素细节以当前构建为准。[查看全部界面文件与复现说明](docs/images/ui-michka-slate-2026-10-22/README.md)。主题与布局见[石板灰界面记录](docs/ui-michka-slate-2026-10-22.md)。
 
-## 当前发布：v1.1.3
+## 固件下载
 
-2026-12-06 发布，构建自 `main` 合并提交 `2b18ebd`，全量门禁 **61 PASS / 0 FAIL / 4 SKIP**。固件用 `vX.Y.Z` 标签发布；NAS 配套应用走自己的 FPK 版本号（当前 1.2.11）。
+[最新正式版](https://github.com/ashllll/p4-7b-fnos-monitor/releases/latest)按 `vX.Y.Z` 标签发布。下载与该标签对应的固件和源码。NAS 配套应用单独使用 FPK 版本号。
 
 | 用途 | 下载 |
 | --- | --- |
-| 完整烧录包（推荐） | [fnos-monitor-v1.1.3-full.zip](https://github.com/ashllll/p4-7b-fnos-monitor/releases/download/v1.1.3/fnos-monitor-v1.1.3-full.zip)：含应用、bootloader、分区表、`flash_args` 与 `FLASH.txt` |
-| 仅应用镜像 | [fnos_monitor.bin](https://github.com/ashllll/p4-7b-fnos-monitor/releases/download/v1.1.3/fnos_monitor.bin)（7,182,192 字节）；另有 `fnos_monitor.elf`、`.map`、`flasher_args.json` |
+| 完整烧录包（推荐） | 在[发布页](https://github.com/ashllll/p4-7b-fnos-monitor/releases/latest)选择 `fnos-monitor-vX.Y.Z-full.zip`，内含应用、bootloader、分区表、`flash_args` 与 `FLASH.txt` |
+| 仅应用镜像 | [fnos_monitor.bin](https://github.com/ashllll/p4-7b-fnos-monitor/releases/latest/download/fnos_monitor.bin)，适用于已确认分区布局一致的设备 |
 
-本次发布的内容：
+当前源码的数字、圆环、进度条与曲线采用 [S3 读数节拍与仪表响应](docs/adr/0021-s3-cadence.md)。CPU 取一秒均值，主网口取五秒均值。告警与历史采样独立运行。
 
-- **读数按合同动效**：CPU 与主网口改为滑动均值逐帧过渡，上下行与合计统一走十进限速，KB 档取整（ADR-0014～0017）。
-- **上传与下行一致**：上行不再逐样本瞬跳，与下行共享 1.2／12／120 KB/s 的十进限速档；合计始终等于屏上所见的上下行之和。
-- **发布审计收口**：NAS 令牌只走请求头、错误文案脱敏、负温与 0 °C 保留、契约正则收紧；FPK 1.2.11 重新打包并与源码逐文件一致。
-- **固件健壮性**：配网凭据先验证后发布、扫描 20 秒超时兜底、配对 NVS 写在锁外、历史回填 1 s→60 s 指数退避。
-- **界面细节**：温度分组每帧只算一次并对溢出行数给出计数提示；配网 AP 清单按实际数量建行并显示总数（含「共 N 个，上下滑动看全」）。
-
-升级到本版前：配对凭据与证书保存在 NVS（0x9000 起的分区），只刷应用、bootloader 与分区表不会清空；执行整片擦除会丢失配对，需要重新走一次配对码流程。
+配对凭据与证书保存在从 `0x9000` 开始的 NVS 分区。升级前请确认设备分区布局与发布包一致，整片擦除会丢失配对。
 
 ## 一眼掌握，按需深入
 
 - **读数与趋势**：CPU、内存、容量、流量与温度集中呈现；网速双线趋势位于网络页。
-- **动效可读**：常规读数在约 480 ms 内匀速走到新值，变化不足一个半末位刻度时 80 ms 内落定；短脉冲会被五秒时间加权均值摊开，不会一闪而过。
+- **动效可读**：CPU 数字和圆环每秒一起更新。数字逐位滚动后停稳，圆环上升时快速回弹，下降时平缓回落。
 - **清单随设备变化**：卷、阵列、磁盘、网口、容器、温度通道与 Wi-Fi 热点按实际数据创建，长名称与长清单可换行、滚动查看。
 - **数据状态清楚表达**：实时、旧值、无数据、权限不足与离线分别提示；保留真实零值，缺失不会伪装成健康。
 - **屏幕完成配置**：Wi-Fi、HTTPS 配对与证书指纹核对无需写入 NAS 管理员密码；详情保留打开时的快照。
@@ -90,7 +84,7 @@
 
 ### 2. 烧录开发板固件
 
-**方式一：直接使用发布包。** 解压 `fnos-monitor-v1.1.3-full.zip`，按包内 `FLASH.txt` 烧录；`flash_args` 已写明 0x2000 bootloader、0x8000 分区表、0x10000 应用：
+**方式一：直接使用发布包。** 解压 `fnos-monitor-vX.Y.Z-full.zip`，按包内 `FLASH.txt` 烧录；`flash_args` 已写明 0x2000 bootloader、0x8000 分区表、0x10000 应用：
 
 ```bash
 esptool.py --chip esp32p4 -p /dev/cu.YOUR_BOARD_PORT -b 460800 write_flash @flash_args
@@ -302,17 +296,17 @@ export FNOS_SERIAL_PORT='/dev/cu.YOUR_BOARD_PORT'
 
 ## 读数与动效
 
-CPU 与主网口（上行、下行、合计）的屏上读数按 [ADR-0014](docs/adr/0014-telemetry-linear-counter.md)～[ADR-0017](docs/adr/0017-tx-slew-and-integer-kb.md) 的合同呈现：
+CPU 与主网口的采样和限速见 [ADR-0015](docs/adr/0015-sliding-readouts.md) 至 [ADR-0017](docs/adr/0017-tx-slew-and-integer-kb.md)，动效节拍见 [ADR-0021](docs/adr/0021-s3-cadence.md)。
 
 | 规则 | 行为 |
 | --- | --- |
-| 过渡 | 读数从当前可见值匀速走到新目标，常规最多 480 ms，变化不足一个半末位刻度时 80 ms 落定；动效在 32 ms 计时器上推进，图表与卡片同一进度 |
-| 均值 | 每个有效样本更新最近五秒的时间加权平均：权重 = 样本覆盖区间与窗口重叠毫秒 ÷ 5000，总和为 1；一次 200 ms 的脉冲只占 4% |
-| 限速 | CPU 每秒最多 0.6 个百分点；上下行按十进量级 1.2／12／120 KB/s，升档到阈值、降档低于 90%；合计等于屏上所示上下行之和 |
+| 过渡 | 每秒取一次最新显示目标。变化的数字从个位开始错峰滚动，单字曲线长 320 ms。圆环与条形使用 LUMEN 弹簧 |
+| 均值 | CPU 数字和圆环取最近 1 秒，主网口取最近 5 秒。样本按窗口内实际时长加权，200 ms 脉冲分别占 20% 和 4% |
+| 限速 | CPU 每秒最多 8 个百分点；上下行按十进量级 1.2／12／120 KB/s，升档到阈值、降档低于 90%；合计等于屏上所示上下行之和 |
 | 单位与精度 | 按当前读数选 KB/s、MB/s、GB/s；KB 档 ≥10 显示整数，<10 一位小数；MB/s 与 GB/s 1–10 两位小数、10 以上一位小数，四位数取整 |
 | 不套限速的部分 | 图表量程、峰值、诊断明细与原始历史；磁盘行跟各盘原始读写速率插值，不跨盘延续 |
 
-ADR-0017 的试验项「把过渡下限抬到 1000 ms」被主机回归否决并回退：慢爬升每次重新定时都会多等一秒，破坏连续到达时刻。限速带先封顶冲刺速度，已经足够压住摆动。取舍见该 ADR 末段。
+负载稳定时，数字与圆环保持静止。短促尖峰在趋势图和峰值中查看。
 
 ## 硬件自适应与资源边界
 
@@ -356,15 +350,15 @@ python3 tools/stack_check.py
 python3 tools/test_history_merge.py
 ```
 
-`tools/host_checks.sh` 是与发布报告共用的主机检查清单（当前 62 项）：字段契约、证书指纹三方一致、管理页接口字段、六段采集截断、满载 JSON 解析、配网提交代次与迟到事件、触摸探测三次重试与无触摸降级、配对状态边界、历史合并、完整主机预览（字形／格式残留／标签溢出／子对象越界／触控压叠／对比度审计）以及 FPK 打包与源码一致性。`tools/verify_all.sh` 逐项执行它，再补固件构建与静态栈深；CI 里最终记 **61 PASS / 4 SKIP**，豁免项来自 [`tools/ci_host_skip.txt`](tools/ci_host_skip.txt)（例如板子模拟器需要真实主机/端口）。
+[`tools/host_checks.sh`](tools/host_checks.sh) 与发布报告共用 61 项主机检查，覆盖采集、配网、配对、历史合并、完整主机预览和 FPK 一致性。`tools/verify_all.sh --ci` 按[环境豁免清单](tools/ci_host_skip.txt)跳过其中 4 项，再检查固件构建、静态栈深和旧组件残留。真 NAS 模拟器另需提供主机、端口及配对条件，执行情况单独记录。
 
 ### 持续集成与发布
 
-每次推送到 `main` 或开 PR，GitHub Actions 用 `espressif/idf:v5.5.5` 容器跑一遍 [.github/workflows/ci.yml](.github/workflows/ci.yml)：先 `bash idf.sh build`（主机预览要读生成的 `build/config/sdkconfig.h`），再 `bash tools/verify_all.sh --ci` 走完 L1 主机回归、L2 构建与静态栈深、`ui_kit` 出局检查；证据目录与固件二进制作为 artifact 保留 14 天。`main` 的合并检查即 `build + host checks`。
+每次推送到 `main` 或开 PR，GitHub Actions 用 `espressif/idf:v5.5.5` 容器跑一遍 [.github/workflows/ci.yml](.github/workflows/ci.yml)：先 `bash idf.sh build`（主机预览要读生成的 `build/config/sdkconfig.h`），再 `bash tools/verify_all.sh --ci` 走完 L1 主机回归、L2 构建与静态栈深、旧 `kk_ui` 残留检查；证据目录与固件二进制作为 artifact 保留 14 天。`main` 的合并检查即 `build + host checks`。
 
-推 `v*` 标签时，同一份构建产物发布为 GitHub Release（当前为 [v1.1.3](https://github.com/ashllll/p4-7b-fnos-monitor/releases/tag/v1.1.3)）：完整包 zip（解压后按包内 `FLASH.txt` 用 `@flash_args` 烧录），以及 raw 固件 bin、bootloader、分区表、elf、map、`flasher_args.json` 与 `FLASH.txt`。
+推 `v*` 标签时，同一份构建产物发布为 GitHub Release（[最新版本](https://github.com/ashllll/p4-7b-fnos-monitor/releases/latest)）：完整包 zip（解压后按包内 `FLASH.txt` 用 `@flash_args` 烧录），以及 raw 固件 bin、bootloader、分区表、elf、map、`flasher_args.json` 与 `FLASH.txt`。
 
-本地提交与推送使用全局 Git hooks（`core.hooksPath=/Users/llll/.config/git/hooks`）：提交时运行 `bash scripts/preflight.sh --staged`，推送时运行 `bash scripts/preflight.sh`。本地检查通过后再推送；现有 Actions 工作流继续执行构建与主机回归，合并前确认检查通过。
+本地提交与推送使用全局 Git hooks：提交时运行 `bash scripts/preflight.sh --staged`，推送时运行 `bash scripts/preflight.sh`。本地检查通过后再推送；现有 Actions 工作流继续执行构建与主机回归，合并前确认检查通过。
 
 `.fpk` 不在 CI 里产出：托管 runner 上没有 `fnpack`，应用仍按[飞牛应用说明](nas/fpk/README.md)在本地 `bash nas/fpk/build.sh` 打包，包内 app 与源码一致性由 `verify_package_sources.py` 当场核对。
 
@@ -377,7 +371,7 @@ python3 tools/test_history_merge.py
 
 ### 最近迭代与版本边界
 
-- **当前发布基线 `2b18ebd` / v1.1.3（2026-12-06）**：读数按 ADR-0014～0017 收口——五秒时间加权均值、480 ms 线性过渡、CPU 0.6 个百分点／秒与上下行 1.2／12／120 KB/s 十进限速、KB 档取整，合计等于所示上下行之和；发布审计剩余 12 项闭环（NAS 令牌只走请求头、错误文案脱敏、负温与 0 °C、契约正则；固件配网先验后发布、扫描 20 秒兜底、配对落盘出锁、回填 1 s→60 s 退避；UI 温度分组缓存与未显示计数、AP 清单自适应）。全量门禁 61 PASS；手机录像取证数字行带大跳变帧 162→25/297（8.4%），`capture-board` 实屏像素与真实触摸仍未执行。FPK 1.2.11 重新打包为 109293 B 并与源码逐文件一致，真实 NAS 升级仍未做。
+- **发布基线 `2b18ebd` / v1.1.3（2026-12-06）**：读数按 ADR-0014～0017 收口——五秒时间加权均值、480 ms 线性过渡、CPU 0.6 个百分点／秒与上下行 1.2／12／120 KB/s 十进限速、KB 档取整，合计等于所示上下行之和；发布审计剩余 12 项闭环（NAS 令牌只走请求头、错误文案脱敏、负温与 0 °C、契约正则；固件配网先验后发布、扫描 20 秒兜底、配对落盘出锁、回填 1 s→60 s 退避；UI 温度分组缓存与未显示计数、AP 清单自适应）。全量门禁 61 PASS；手机录像取证数字行带大跳变帧 162→25/297（8.4%），`capture-board` 实屏像素与真实触摸仍未执行。FPK 1.2.11 重新打包为 109293 B 并与源码逐文件一致，真实 NAS 升级仍未做。
 - **此前发布基线 `6ae531d`（2026-10-30）**：审计项收口与 FPK 1.2.11——汇聚负载单次采样、ZFS 与卷容量语义、Docker JSON 与超时、触摸探测失败后无触摸启动、网卡失联重关联，默认主题定为 `michka`。打包流程新增「包内 app 与源码逐文件一致」门禁。
 - **此前已发布基线 `b64be21`（2026-10-23）**：完成圆环与同行单位对齐、Wi-Fi 恢复及网络清单布局缓存，源码已发布。在线拖动实测仍约 20–26 FPS；手势、整屏实拍、长期运行与故障恢复边界见[验证记录](docs/ui-validation-2026-10-23.md)和[当前待办](docs/todo-implementation-2026-10-23.md)。
 - **michka 石板灰界面（2026-10-22 视觉基线）**：六页共用一套 slate sensor-panel 皮肤——近黑画布、灰色纯色气泡卡片、居中方块帽标题、Inter 数字、顶栏日期与大号时钟；清单统一行高，卡底只停在整行；图表去掉刻度只留卡头量程。2026-10-25 起卡片统一为纯色表面，不再使用渐变。产品图于 2026-11-02 用当时源码重新渲染。[设计与验证](docs/ui-michka-slate-2026-10-22.md) · [历史 ULTRA 记录](docs/ui-ultra-release-2026-10-14.md)。
@@ -392,7 +386,7 @@ python3 tools/test_history_merge.py
 ### 设计上就存在的边界
 
 - 时序：NAS 采样 1 秒、板端轮询 200 毫秒、UI 数据帧最小间隔 100 毫秒、读数动效 32 毫秒一帧；刷新快于采样不会产生新数据。
-- 均值与限速只作用于屏上读数：五秒时间加权会摊平短脉冲，限速会推迟尖峰到达；图表、峰值、量程与诊断保留原始值。
+- 均值与限速只作用于屏上读数：时间加权会摊平短脉冲，限速会推迟尖峰到达；图表、峰值、量程与诊断保留原始值。
 - 曲线按秒采样：板端环形缓冲 600 点，NAS 端 `/history` 默认只保留 300 行；两边都只在内存里，重启即空。
 - 快照读侧非阻塞、写侧持锁拷贝：清单越大，单次提交持锁越久，极端清单下 UI 会拿到上一帧。
 - 证书只钉配对时人工核对的那一枚，不做公共 CA 链校验并跳过 CN 校验（换 IP 不影响信任）；NAS 换证书必须重新配对。
@@ -419,7 +413,7 @@ python3 tools/test_history_merge.py
 
 | 现象 | 检查入口 |
 | --- | --- |
-| 数字比 NAS 面板慢半拍或尖峰被压平 | 五秒时间加权均值与十进限速的设计取舍；图表、峰值与诊断仍是原始值，见[读数与动效](#读数与动效) |
+| 数字比 NAS 面板慢半拍或尖峰被压平 | CPU 一秒与网速五秒均值、显示限速和取值间隔会造成滞后；图表、峰值与诊断仍是原始值，见[读数与动效](#读数与动效) |
 | 应用无法安装、启用或更新 | 应用中心日志、`python312`、平台兼容性与端口冲突；见[应用排障](nas/fpk/README.md#装不上起不来的时候) |
 | 容器没有数据 | 容器采集开关、能力矩阵、Docker Socket 与辅助进程；未启用／无权限不等于零容器 |
 | 开发板无法连接 NAS | NAS 地址、实际遥测端口、监听状态与网络；区分连接、TLS 和令牌错误 |
@@ -449,6 +443,6 @@ python3 tools/test_history_merge.py
 
 ## 许可证
 
-项目自有固件、采集器与飞牛应用采用 [Apache License 2.0](LICENSE)。[第三方组件清单](components/fnos_monitor/ui_kit/third_party/README.md)说明 Damped Springs（Ryan Juckett，zlib-style）与 d3-shape 的 `curveBasis` 派生实现（Mike Bostock，ISC）；LVGL / cJSON 为 MIT；Inter、Noto Sans SC、Chakra Petch 字体为 SIL OFL，相关许可保留在 [fonts/](components/fnos_monitor/fonts/)。
+项目自有固件、采集器与飞牛应用采用 [Apache License 2.0](LICENSE)。[第三方组件清单](components/fnos_monitor/ui_kit/third_party/README.md)列出了 [LUMEN 动画核心](components/fnos_monitor/ui_kit/third_party/lumen/LICENSE.upstream)（AGPL-3.0）、Damped Springs（Ryan Juckett，zlib-style）与 d3-shape 的 `curveBasis` 派生实现（Mike Bostock，ISC）；LVGL / cJSON 为 MIT；Inter、Noto Sans SC、Chakra Petch 字体为 SIL OFL，相关许可保留在 [fonts/](components/fnos_monitor/fonts/)。
 
 **michka 迁移部分继承上游 CC BY-NC 4.0（署名—非商业性使用）**：michka 原始材料及其衍生修改保留上游许可、作者与修改记录，不适用本项目自有代码的 Apache-2.0 声明。现有独立代码和第三方依赖仍保留各自许可；本轮没有替换上游许可、没有把 michka 代码并入本仓库发布。

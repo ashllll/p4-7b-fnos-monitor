@@ -33,9 +33,13 @@ static void verify_readout_slew(void)
             sum = visible_text(lv_obj_get_parent(visible_text(lv_screen_active(), "双向合计")), "750");
         }
         assert(rx && tx && (page ? sum != NULL : cpu != NULL));
-        double prior_cpu = 30, prior_rx = 650, prior_tx = 100;
+        double prior_cpu, prior_rx, prior_tx;
+        uint32_t cpu_at = fnos_ui_readout_trajectory(&prior_cpu, &prior_rx, &prior_tx);
+        assert(prior_cpu == 30 && prior_rx == 650 && prior_tx == 100);
         double peak_cpu = 0, peak_rx = 0, peak_tx = 0;
         unsigned next_frame = frames[0], next_sample = samples[0], fi = 1, si = 1;
+        unsigned last_change = 0, visible_changes = 0;
+        double shown_rx = 650;
         unsigned checks = 0, last_check = 0, positive = 0, negative = 0;
         for (unsigned ms = 1; ms <= 24000; ms++) {
             vtick_advance(1); s_motion_clock_us += 1000;
@@ -52,36 +56,54 @@ static void verify_readout_slew(void)
             next_frame += frames[fi++ % 3];
             if (ms > 10000 && ms < 10400) continue;
             lv_timer_handler(); lv_refr_now(NULL);
+            double c, r, t;
+            uint32_t cpu_tick = fnos_ui_readout_trajectory(&c, &r, &t);
+            double shown = atof(lv_label_get_text(rx));
+            if (shown != shown_rx) {
+                assert(!last_change || ms - last_change >= 1000);
+                assert(fabs(shown - r) <= .501);
+                assert(fabs(atof(lv_label_get_text(tx)) - t) <= .501);
+                if (cpu) assert(fabs(atof(lv_label_get_text(cpu)) - c) <= .051);
+                last_change = ms;
+                shown_rx = shown;
+                visible_changes++;
+            }
+            if (page) assert(fabs(slew_test_rate(sum) - shown - atof(lv_label_get_text(tx))) <= 6.5);
             if (ms % 500) continue;
-            double c = cpu ? atof(lv_label_get_text(cpu)) : 30;
-            /* Overview puts both units in one parent; these samples remain KB/s. */
-            double r = atof(lv_label_get_text(rx)), t = atof(lv_label_get_text(tx));
             double dt = (ms - last_check) / 1000.;
             double dc = c - prior_cpu, dr = r - prior_rx, dtx = t - prior_tx;
             /* A label can lag its shown-value clock by one maximum (52 ms) frame. */
             /* KB/s reads fill at ones digit (ADR-0017): one unit of display quantum. */
-            const double cpu_round = .1001 + .6*.052, rx_round = 1 + 12*.052;
-            if (fabs(dc) > .6 * dt + cpu_round)
-                fprintf(stderr, "slew CPU page=%d ms=%u dt=%.3f prior=%.3f value=%.3f delta=%.3f allowed=%.3f\n", page, ms, dt, prior_cpu, c, dc, .6*dt+cpu_round);
-            assert(fabs(dc) <= .6 * dt + cpu_round);
+            const double rx_round = 1 + 12*.052;
+            double cpu_dt = (cpu_tick - cpu_at) / 1000.;
+            cpu_at = cpu_tick;
+            if (fabs(dc) > 8 * cpu_dt + .0001)
+                fprintf(stderr, "slew CPU page=%d ms=%u dt=%.3f prior=%.3f value=%.3f delta=%.3f allowed=%.3f\n", page, ms, cpu_dt, prior_cpu, c, dc, 8*cpu_dt);
+            assert(fabs(dc) <= 8 * cpu_dt + .0001);
             if (fabs(dr) > 12 * dt + rx_round)
                 fprintf(stderr, "slew RX page=%d ms=%u dt=%.3f prior=%.3f value=%.3f delta=%.3f allowed=%.3f\n", page, ms, dt, prior_rx, r, dr, 12*dt+rx_round);
             assert(fabs(dr) <= 12 * dt + rx_round);
-            if (page) assert(fabs(slew_test_rate(sum) - r - t) <= 6.5); /* KB integer + 0.01 MB/s rounding. */
+            if (cpu) {
+                if (last_check >= 500 && ms <= 2500) {
+                    assert(fabs(dc - 8*cpu_dt) <= .0001);
+                    peak_cpu = fmax(peak_cpu, dc/cpu_dt);
+                }
+                if (ms >= 3500 && ms <= 12000) assert(fabs(c - 50) < .001);
+                if (last_check >= 12500 && ms <= 17000) assert(fabs(dc + 8*cpu_dt) <= .0001);
+                if (ms >= 18000) assert(fabs(c - 10) < .001);
+            }
             if (last_check >= 6000 && ms <= 12000) {
-                if (cpu) { assert(fabs(dc - .6*dt) <= cpu_round); peak_cpu = fmax(peak_cpu, dc/dt); }
                 assert(fabs(dr - 12*dt) <= rx_round);
                 /* TX shares the decade band now: goal 100-580 keeps band 100, cap 12 KB/s. */
                 if (ms <= 10000 || last_check >= 11000) assert(fabs(dtx - 12*dt) <= 1 + 12*.052);
                 peak_rx = fmax(peak_rx, dr/dt); peak_tx = fmax(peak_tx, dtx/dt); positive++;
             }
             if (last_check >= 20000) {
-                if (cpu) assert(fabs(dc + .6*dt) <= cpu_round);
                 assert(fabs(dr + 12*dt) <= rx_round); negative++;
             }
             prior_cpu = c; prior_rx = r; prior_tx = t; last_check = ms; checks++;
         }
-        assert(positive >= 8 && negative >= 6);
+        assert(positive >= 8 && negative >= 6 && visible_changes >= 18 && visible_changes <= 24);
         fprintf(stderr, "slew page=%d checks=%u steady=%u reverse=%u CPU<=%.3f pp/s RX<=%.3f KB/s/s TX=%.3f KB/s/s\n",
                 page, checks, positive, negative, peak_cpu, peak_rx, peak_tx);
         if (page == 2) {
@@ -101,7 +123,9 @@ static void verify_readout_slew(void)
                 }
                 lv_timer_handler(); lv_refr_now(NULL);
                 if (ms % 500) continue;
-                double value = slew_test_rate(rx), delta = value-last;
+                double c, value, t;
+                fnos_ui_readout_trajectory(&c, &value, &t);
+                double delta = value-last;
                 if (ms >= 2000 && ms <= 6000) { assert(fabs(delta-60) < 12); fast_up++; }
                 if (ms >= 14000 && ms <= 18000) { assert(fabs(delta+60) < 12); fast_down++; }
                 if (ms >= 23500) { assert(fabs(delta+6) < 1.8); slow_down++; }

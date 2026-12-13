@@ -191,7 +191,7 @@
 bash nas/fpk/build.sh
 ```
 
-**别直接跑 `fnpack build`**：它会把包目录里的一切塞进包里，包括开发机上跑过服务端之后留下的 `__pycache__/*.pyc`（本机 Python 版本的字节码，而 NAS 上是 python312）。`build.sh` 会先清理、再打包、打完立刻扫一遍产物。
+请用 `bash nas/fpk/build.sh` 打包。直接运行 `fnpack build` 会带上 `__pycache__` 中的 `.pyc` 文件，开发机和 NAS 的 Python 版本可能不同。打包脚本会先清理缓存，再构建并检查产物。
 
 ## 本地怎么验
 
