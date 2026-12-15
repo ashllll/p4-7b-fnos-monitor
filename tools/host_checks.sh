@@ -13,6 +13,7 @@ fnos_host_checks() {
   "$@" "权限分类器（矩阵的每一格都来自它）" python3 nas/fpk/perm_check.py
   "$@" "主机预览（四条版面审计 + 配对流程断言）" bash tools/preview/run.sh "$preview_out"
   "$@" "滚动条与卡片间距" node tools/preview/scroll_gap.js "tools/preview/$preview_out"
+  "$@" "同序号快照复用温度组无悬空指针（ASAN）" python3 tools/test_temp_group_reuse.py
   "$@" "渲染失败按字形/几何分诊（无设备）" bash tools/preview/test_render_diagnosis.sh
   "$@" "Python 开发模式零警告（未关闭的 socket/文件）" python3 nas/fpk/devmode_check.py 30
   "$@" "截断真的发生了（六段各喂 50 条）" python3 nas/fpk/collector_check.py

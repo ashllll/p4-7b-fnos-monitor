@@ -40,9 +40,9 @@ Windows PowerShell 同上，用 `python` 代替 `python3`；没有 `cc`/`c++` �
 指向本机编译器（例如 `$env:CC = "gcc"`）。这两个脚本会在系统临时目录里拼翻译单元，
 只用标准库 + 生产文件 + `managed_components/espressif__cjson`。
 
-## 2. 诊断固件（板端证据的来源，默认关闭）
+## 2. 诊断固件（板端证据的来源）
 
-诊断心跳在 `CONFIG_FNOS_SOAK_DIAG=y` 时由 LVGL 事件循环每 10 秒打一行，默认 `n`。
+诊断心跳在 `CONFIG_FNOS_SOAK_DIAG=y` 时由 LVGL 事件循环每 10 秒打一行，默认 `y`（生产构建已启用）。
 **必须走工程自己的入口构建**，否则 `ESP_IDF_VERSION` 没导出，kconfig 重配会丢掉
 `CONFIG_SLAVE_IDF_TARGET_*` 一族符号，`esp_hosted` 直接报 `#error "Unknown Slave Target"`：
 
@@ -50,7 +50,7 @@ Windows PowerShell 同上，用 `python` 代替 `python3`；没有 `cc`/`c++` �
 FNOS_IDF_ENV=/Users/<USER>/code/esp/use-esp-idf-5.5.5.sh ./idf.sh build          # 默认版
 FNOS_IDF_ENV=/Users/<USER>/code/esp/use-esp-idf-5.5.5.sh ./idf.sh \
     -B build_diag -D SDKCONFIG=$PWD/build_diag/sdkconfig build                 # 诊断版
-# 诊断版的 sdkconfig 是主 sdkconfig 的副本 + CONFIG_FNOS_SOAK_DIAG=y，不要手改主 sdkconfig
+# 诊断版使用独立 SDKCONFIG，保留独立构建目录与 ELF 身份
 python3 tools/stack_check.py --elf build_diag/fnos_monitor.elf
 ```
 

@@ -28,11 +28,12 @@ prefix = r'''
 #define ESP_OK 0
 #define ESP_LOGE(...) (++errors)
 #define ESP_LOGW(...) (++warnings)
+#define ESP_LOGI(...) (++infos)
 #define pdMS_TO_TICKS(x) (x)
 using esp_err_t = int;
 using esp_timer_handle_t = void *;
 struct esp_timer_create_args_t { const char *name; };
-static int errors, warnings, create_rc, start_rc, delete_rc;
+static int errors, warnings, infos, create_rc, start_rc, delete_rc;
 static int created, started, deleted;
 static esp_err_t esp_timer_create(const esp_timer_create_args_t *, void **out) {
     ++created; if (!create_rc) *out = reinterpret_cast<void *>(1); return create_rc;

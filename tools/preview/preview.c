@@ -501,7 +501,7 @@ typedef struct {
                *alloc_fail_at, *alloc_seed_one, *gesture_fps,
                *partial, *size, *chart_map, *pair_first_entry, *hardware_fixture,
                *barmap, *data_motion, *numbers, *net_geometry, *refresh_work,
-               *cardmap, *cardmap_at, *palette;
+               *temp_reuse, *cardmap, *cardmap_at, *palette;
 } preview_scn_t;
 static preview_scn_t scn;
 static bool s_scn_loaded;
@@ -549,6 +549,7 @@ static void scenario_load(void)
     scn.numbers               = getenv("PREVIEW_NUMBERS");
     scn.net_geometry          = getenv("PREVIEW_NET_GEOMETRY");
     scn.refresh_work          = getenv("PREVIEW_REFRESH_WORK");
+    scn.temp_reuse            = getenv("PREVIEW_TEMP_REUSE");
     scn.cardmap               = getenv("PREVIEW_CARDMAP");
     scn.cardmap_at            = getenv("PREVIEW_CARDMAP_AT");
     scn.palette               = getenv("KK_PALETTE");
@@ -7329,6 +7330,32 @@ static void verify_overview_number_masks(void)
     puts("checks: gated one/three-digit overview readings remain complete PASS");
 }
 
+static void verify_temp_group_reuse(void)
+{
+    const fnos_status_t *previous = s_override_status;
+    fnos_status_t fixture = {0};
+    fill_live(&fixture);
+    assert(fixture.ntemps > 0);
+    fixture.source_seq = 1;
+    fixture.source_ts_ms = 1000;
+    s_override_status = &fixture;
+    /* 每次 tick 换一份 backing storage（同真机轮询），但 seq/ts 不变：
+       温度组缓存必须持有自己的 dev 副本，不能指向上一次快照。 */
+    for (int page = 3; page <= 4; page++) {
+        fnos_ui_set_page(page);
+        fnos_ui_motion_settle();
+        for (int tick = 0; tick < 4; tick++) {
+            fill_live(&fixture);
+            fixture.source_seq = 1;
+            fixture.source_ts_ms = 1000;
+            regression_tick();
+        }
+    }
+    s_override_status = previous;
+    fnos_status_release(&fixture);
+    puts("checks: same-frame snapshot copies keep temperature groups valid PASS");
+}
+
 static void verify_refresh_work(void)
 {
     lv_display_t *display = lv_display_get_default();
@@ -7566,6 +7593,7 @@ int main(int argc, char **argv)
         return preview_finish();
     }
     if (scn.refresh_work) { verify_refresh_work(); return preview_finish(); }
+    if (scn.temp_reuse) { verify_temp_group_reuse(); return preview_finish(); }
     if (scn.data_motion) {
         if (!strcmp(scn.data_motion, "temperature")) verify_temperature_colors();
         else if (!strcmp(scn.data_motion, "range")) verify_product_range_motion();
