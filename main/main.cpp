@@ -84,14 +84,38 @@ static void heap_timer_cb(void *arg)
 }
 #endif
 
+#include "esp_system.h"       // esp_reset_reason：开机复位原因（生产构建也打）
+
+/* 复位原因名：开机取证（生产构建也打）与长测诊断共用；名字与 soak72 的 "ev" 契约一致。 */
+static const char *reset_reason_name(esp_reset_reason_t r)
+{
+    switch (r) {
+    case ESP_RST_POWERON:    return "power_on";
+    case ESP_RST_EXT:        return "ext";
+    case ESP_RST_SW:         return "sw";
+    case ESP_RST_PANIC:      return "panic";
+    case ESP_RST_INT_WDT:    return "int_wdt";
+    case ESP_RST_TASK_WDT:   return "task_wdt";
+    case ESP_RST_WDT:        return "wdt";
+    case ESP_RST_DEEPSLEEP:  return "deep_sleep";
+    case ESP_RST_BROWNOUT:   return "brownout";
+    case ESP_RST_SDIO:       return "sdio";
+    case ESP_RST_USB:        return "usb";
+    case ESP_RST_JTAG:       return "jtag";
+    case ESP_RST_EFUSE:      return "efuse";
+    case ESP_RST_PWR_GLITCH: return "pwr_glitch";
+    case ESP_RST_CPU_LOCKUP: return "cpu_lockup";
+    default:                 return "unknown";
+    }
+}
+
 #if CONFIG_FNOS_SOAK_DIAG
-/* ── 72 小时长测诊断心跳（给 tools/audit125/soak72.py 只读采集）──────────────
+/* ── 稳定性诊断心跳（生产默认开启；也给 tools/audit125/soak72.py 只读采集）────
    故意跑在 **LVGL 事件循环**里：这个 lv_timer 由适配器的 LVGL 任务调用，所以
    "有没有心跳"直接等于"LVGL 任务还活着"，两次心跳的间隔就是验收表里那条 ≤15 秒。
    它**不测帧耗时、不测触摸延迟**——那两件事要另做屏幕/触摸验收，心跳再稳也不能
    当流畅度证据。看堆余量给人读请开 FNOS_HEAP_DEBUG，这条只给机器解析。 */
 #include "esp_app_desc.h"     // esp_app_get_elf_sha256：固件 ELF 的 SHA-256
-#include "esp_system.h"       // esp_reset_reason：异常复位原因
 #include "fnos_pair.h"        // fnos_pair_stack_min_free
 #include "freertos/task.h"    // uxTaskGetStackHighWaterMark
 
@@ -110,17 +134,10 @@ static void diag_timer_cb(lv_timer_t *t)
     if (!ev_name[0]) {
         // 只有"上一轮跑挂了"才算异常：掉电/USB/软复位都是计划内动作，
         // 长测前换固件重启不该被记成非计划复位（审计 §4：0 次非计划复位）。
-        const char *nm = NULL;
-        switch (esp_reset_reason()) {
-        case ESP_RST_PANIC:      nm = "panic";      break;
-        case ESP_RST_INT_WDT:    nm = "int_wdt";    break;
-        case ESP_RST_TASK_WDT:   nm = "task_wdt";   break;
-        case ESP_RST_WDT:        nm = "wdt";        break;
-        case ESP_RST_BROWNOUT:   nm = "brownout";   break;
-        case ESP_RST_CPU_LOCKUP: nm = "cpu_lockup"; break;
-        default: break;
-        }
-        if (nm) snprintf(ev_name, sizeof(ev_name), "%s", nm);
+        const esp_reset_reason_t rr = esp_reset_reason();
+        if (rr == ESP_RST_PANIC || rr == ESP_RST_INT_WDT || rr == ESP_RST_TASK_WDT ||
+            rr == ESP_RST_WDT || rr == ESP_RST_BROWNOUT || rr == ESP_RST_CPU_LOCKUP)
+            snprintf(ev_name, sizeof(ev_name), "%s", reset_reason_name(rr));
     }
 
     uk_number_stats_t motion;
@@ -224,9 +241,9 @@ static bool ui_build_locked(void)
             continue;
         }
 #if CONFIG_FNOS_SOAK_DIAG
-        // 长测心跳：建在 LVGL 任务里，所以它活着 = LVGL 事件循环还在跑。
+        // 稳定性心跳：建在 LVGL 任务里，所以它活着 = LVGL 事件循环还在跑。
         if (lv_timer_create(diag_timer_cb, 10 * 1000, NULL))
-            ESP_LOGW(TAG, "SOAK DIAG: 每 10 秒一行 FNOS_DIAG（长测专用，生产版请关掉）");
+            ESP_LOGI(TAG, "stability diag: 每 10 秒一行 FNOS_DIAG");
         else
             ESP_LOGE(TAG, "SOAK DIAG timer allocation failed: no FNOS_DIAG heartbeat");
 #endif
@@ -264,6 +281,10 @@ static void ui_retry_task(void *arg)
 
 extern "C" void app_main(void)
 {
+    {
+        const esp_reset_reason_t rr = esp_reset_reason();
+        ESP_LOGI(TAG, "reset reason %d (%s)", (int)rr, reset_reason_name(rr));
+    }
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());

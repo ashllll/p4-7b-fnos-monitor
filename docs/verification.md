@@ -27,7 +27,7 @@ python3 tools/stack_check.py
 
 栈检查读取最新 ELF 的七个任务入口，给出静态深度下界。树外调用、函数指针回调、中断嵌套和运行时高水位仍需独立验证；主机预览的栈大小不能证明设备栈安全。
 
-默认构建不证明 `CONFIG_FNOS_SOAK_DIAG` 分支已编译。诊断版使用独立构建目录／sdkconfig，并保留对应 ELF 身份；不要覆盖个人配置。
+`CONFIG_FNOS_SOAK_DIAG` 默认 `y`，默认构建已编译心跳分支；如需单独诊断构建，仍使用独立构建目录／sdkconfig，并保留对应 ELF 身份，不要覆盖个人配置。
 
 ## UI 与预览
 

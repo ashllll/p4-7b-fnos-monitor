@@ -71,7 +71,7 @@ typedef struct {
 /* 一台设备（= 一个 dev）在本帧里的分组结果 */
 typedef struct {
     char       *name;        /* 显示名：dn；同名设备多于一台时 "dn · dev" */
-    const char *dev;             /* 稳定 id（分组键，指向 s_st.temps，只在本帧有效） */
+    char       *dev;             /* 稳定 id（分组键，自有副本，跨快照有效） */
     int         first, count;    /* 在 st->temps[] 里的区间（已按 dev,ch 排过序） */
     int         hot;             /* 组内最热那一路的下标 */
     int         inline_ch;       /* 单通道设备：通道名并进块头，不再单起一行 */
@@ -4435,8 +4435,11 @@ static bool temp_groups(void)
     if ((st->source_seq || st->source_ts_ms) && s_tgrp_n > 0 &&
         st->source_seq == s_tgrp_seq && st->source_ts_ms == s_tgrp_ts)
         return true;      /* 数据帧没换：沿用上一次分组，不每帧全量重算 */
-    for (int i = 0; i < s_tgrp_n; i++) { lv_free(s_tgrp[i].name); s_tgrp[i].name = NULL; }
-    s_tgrp_n = 0; /* Old dev pointers belong to the previous snapshot. */
+    for (int i = 0; i < s_tgrp_n; i++) {
+        lv_free(s_tgrp[i].name); s_tgrp[i].name = NULL;
+        lv_free(s_tgrp[i].dev);  s_tgrp[i].dev = NULL;
+    }
+    s_tgrp_n = 0;
     s_temp_hidden = 0;
     if (n > s_tgrp_capacity) {
         temp_grp_t *grown = uk_realloc(s_tgrp, (size_t)n * sizeof *grown);
@@ -4451,14 +4454,14 @@ static bool temp_groups(void)
     int i = 0;
     while (i < n && s_tgrp_n < s_tgrp_capacity) {
         temp_grp_t *g = &s_tgrp[s_tgrp_n];
-        g->dev   = st->temps[i].dev[0] ? st->temps[i].dev : st->temps[i].ch;
+        const char *dev = st->temps[i].dev[0] ? st->temps[i].dev : st->temps[i].ch;
         g->first = i;
         g->hot   = i;
         g->max_c = st->temps[i].c;
         int j = i;
         while (j < n) {
             const char *d = st->temps[j].dev[0] ? st->temps[j].dev : st->temps[j].ch;
-            if (strcmp(d, g->dev) != 0) break;
+            if (strcmp(d, dev) != 0) break;
             if (st->temps[j].c > g->max_c) { g->max_c = st->temps[j].c; g->hot = j; }
             j++;
         }
@@ -4468,6 +4471,9 @@ static bool temp_groups(void)
             if (st->temps[k].c < g->min_c) g->min_c = st->temps[k].c;
             if (st->temps[k].c > g->max_c) g->max_c = st->temps[k].c;
         }
+        g->dev = uk_alloc(strlen(dev) + 1);
+        if (!g->dev) break;
+        memcpy(g->dev, dev, strlen(dev) + 1);
         s_tgrp_n++;
         i = j;
     }
@@ -4494,7 +4500,11 @@ static bool temp_groups(void)
         s_tgrp[a].name = uk_alloc(size);
         if (!s_tgrp[a].name) {
             /* 审计 B23：建到一半没内存——保留已建组，没上屏的设备数进页脚提示。 */
-            for (int k = a; k < s_tgrp_n; k++) s_temp_hidden++;
+            for (int k = a; k < s_tgrp_n; k++) {
+                s_temp_hidden++;
+                lv_free(s_tgrp[k].dev);
+                s_tgrp[k].dev = NULL;
+            }
             s_tgrp_n = a;
             break;
         }
