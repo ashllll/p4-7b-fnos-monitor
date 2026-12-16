@@ -120,10 +120,10 @@ class DockerRecoveryTests(unittest.TestCase):
                     launch.snapshot = fake_snapshot
                     launch.mpt_temperatures = fake_mpt_temperatures
                     launch.trusted_code = lambda path: None
-                    uid, gid = os.getuid(), os.getgid()
+                    # Synthetic non-root identity: CI runs as root, but production rejects uid/gid 0.
                     identity = {'uid': 0, 'gid': 0}
-                    launch.pwd.getpwnam = lambda name: SimpleNamespace(pw_uid=uid)
-                    launch.grp.getgrnam = lambda name: SimpleNamespace(gr_gid=gid)
+                    launch.pwd.getpwnam = lambda name: SimpleNamespace(pw_uid=1234)
+                    launch.grp.getgrnam = lambda name: SimpleNamespace(gr_gid=1234)
                     launch.os.getuid = lambda: identity['uid']
                     launch.os.getgid = lambda: identity['gid']
                     launch.os.setgroups = lambda groups: None
