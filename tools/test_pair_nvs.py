@@ -123,11 +123,19 @@ int main(void) {
 }
 '''
 def main():
-    program=PRE+'\n'+'\n'.join(function(n) for n in ('has_cert','stored_cert_valid','nvs_load'))+'\n'+MAIN
+    program=PRE+'\n'+'\n'.join(function(n) for n in ('copy_cfg_text','cfg_defaults','has_cert','stored_cert_valid','nvs_load'))+'\n'+MAIN
     with tempfile.TemporaryDirectory() as tmp:
         c=Path(tmp)/'nvs.c'; binary=Path(tmp)/'nvs'; c.write_text(program)
         command=['cc','-std=c11','-UNDEBUG','-fsanitize=address,undefined','-I',str(ROOT/'components/fnos_monitor'),str(c),'-o',str(binary)]
         subprocess.run(command,check=True); subprocess.run([str(binary)],check=True,cwd=tmp)
+        stack_binary=Path(tmp)/'nvs-stack'; stack_src=Path(tmp)/'nvs-stack.c'; stack_src.write_text(program)
+        subprocess.run(['cc','-std=c11','-O2','-fstack-usage','-I',str(ROOT/'components/fnos_monitor'),str(stack_src),'-o',str(stack_binary)],check=True,cwd=tmp)
+        su=list(Path(tmp).glob('*.su')); assert len(su)==1, su
+        frames={line.split('\t')[0].split(':')[-1]:int(line.split('\t')[1])
+                for line in su[0].read_text().splitlines() if len(line.split('\t'))>=2}
+        frame=frames.get('nvs_load',10**9)
+        assert frame<=512, f'nvs_load stack frame {frame} B > 512 B'
+        print(f'PASS: nvs_load stack frame {frame} B <= 512 B')
         mutant=program.replace('ec != ESP_ERR_NVS_NOT_FOUND || ef != ESP_ERR_NVS_NOT_FOUND','false')
         if mutant==program: raise RuntimeError('negative control no longer matches')
         c.write_text(mutant); subprocess.run(command,check=True)

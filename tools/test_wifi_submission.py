@@ -7,6 +7,10 @@ from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
 source = (root / 'components/fnos_monitor/fnos_net.c').read_text()
+header = (root / 'components/fnos_monitor/fnos_net.h').read_text()
+legacy_static_api = re.compile(r'^\s*const char \*(?:fnos_net_state_str|fnos_net_ip)\s*\(', re.M)
+assert not legacy_static_api.search(source), 'unused static-buffer network API in fnos_net.c'
+assert not legacy_static_api.search(header), 'unused static-buffer network API in fnos_net.h'
 
 def function(name):
     match = re.search(r'^(?:static )?[\w *]+\b' + name + r'\([^;]*?\)\s*\{', source, re.M)

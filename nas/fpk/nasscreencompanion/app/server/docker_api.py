@@ -1,4 +1,5 @@
 """Bounded read-only Docker transport, direct in tests or through the inherited reader FD."""
+import array
 import http.client
 import json
 import math
@@ -15,6 +16,8 @@ MAX_FRAME = 256 * 1024
 _lock = threading.Lock()
 _reader = None
 _broken = False
+_control = None
+_control_broken = False
 
 
 def _reap_reader():
@@ -167,16 +170,58 @@ class DockerMetrics:
 _metrics = DockerMetrics(_metrics_get)
 
 
+def _request_reader():
+    global _control, _control_broken
+    if _control_broken:
+        raise ConnectionError('container reader unavailable; restart the application')
+    try:
+        if _control is None:
+            _control = socket.socket(fileno=int(os.environ['NSC_DOCKER_CONTROL_FD']))
+            _control.settimeout(3)
+        _control.sendall(b'N')
+        data, ancillary, _, _ = _control.recvmsg(1, socket.CMSG_SPACE(array.array('i').itemsize))
+        fds = []
+        for level, kind, raw in ancillary:
+            if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                received = array.array('i')
+                received.frombytes(raw[:len(raw) - len(raw) % received.itemsize])
+                fds.extend(received)
+        if data != b'N' or len(fds) != 1:
+            for fd in fds:
+                os.close(fd)
+            raise ConnectionError('container reader control failed')
+        return socket.socket(fileno=fds[0])
+    except Exception as exc:
+        _control_broken = True
+        if _control is not None:
+            try:
+                _control.close()
+            except OSError:
+                pass
+            _control = None
+        if isinstance(exc, ConnectionError):
+            raise
+        raise ConnectionError('container reader unavailable: %s' % exc) from exc
+
+
 def _reader_frame(command):
     global _reader, _broken
+    control_fd = os.environ.get('NSC_DOCKER_CONTROL_FD')
     fd = os.environ.get('NSC_DOCKER_READER_FD')
-    if fd:
+    if control_fd or fd:
         with _lock:
-            if _broken:
-                raise ConnectionError('container reader unavailable; restart the application')
+            if _reader is None:
+                if control_fd:
+                    _reader = _request_reader()
+                else:
+                    if _broken:
+                        raise ConnectionError('container reader unavailable; restart the application')
+                    try:
+                        _reader = socket.socket(fileno=int(fd))
+                    except Exception:
+                        _broken = True
+                        raise
             try:
-                if _reader is None:
-                    _reader = socket.socket(fileno=int(fd))
                 timeout = 13 if command == b'T' else 4
                 deadline = time.monotonic() + timeout
                 _reader.settimeout(timeout)
@@ -188,15 +233,14 @@ def _reader_frame(command):
                 if not isinstance(frame, dict):
                     raise ValueError('invalid container reader frame')
             except Exception:
-                # 继承的 FD 无效/已关闭时 _reader 还是 None；先标记通道失效再关，
-                # 不能让清理本身抛 AttributeError 掩盖真正的错误。
-                _broken = True
                 reader, _reader = _reader, None
                 if reader is not None:
                     try:
                         reader.close()
                     except OSError:
                         pass
+                if not control_fd:
+                    _broken = True
                 raise
         if 'errno' in frame:
             raise OSError(frame['errno'], frame.get('error', 'container reader failed'))

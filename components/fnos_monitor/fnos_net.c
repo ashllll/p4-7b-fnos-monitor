@@ -381,13 +381,6 @@ void fnos_net_state_str_r(char *out, size_t cap)
     fnos_utf8_copy(out, cap, full);         // 只可能在字符边界上截断（审计 M10）
 }
 
-const char *fnos_net_state_str(void)
-{
-    static char buf[WIFI_STATE_STR_MAX];
-    fnos_net_state_str_r(buf, sizeof buf);
-    return buf;
-}
-
 /* ── 本轮配网提交状态的对外接口（审计 M04 + M05）──────────────────── */
 
 fnos_wifi_submit_t fnos_net_submit_state(void)
@@ -553,14 +546,6 @@ bool fnos_net_online(void) {
     return s_online;
 }
 
-const char *fnos_net_ip(void) {
-    static char buf[16];                    // 返回值在下次调用前有效
-    portENTER_CRITICAL(&s_ip_mux);
-    memcpy(buf, s_ip, sizeof(buf));
-    buf[sizeof(buf) - 1] = 0;
-    portEXIT_CRITICAL(&s_ip_mux);
-    return (s_online && buf[0]) ? buf : "";
-}
 
 // 纯内存读：UI 每帧都会调，绝不能在这里发 RPC
 int8_t fnos_net_rssi(void) {

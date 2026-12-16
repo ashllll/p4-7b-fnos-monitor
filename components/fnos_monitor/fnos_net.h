@@ -16,10 +16,7 @@ void        fnos_net_start(void);
 // 界面据此提示"该配网了"，而不是让板子默默重连到天荒地老。
 bool        fnos_net_configured(void);
 // 给用户看的一行状态：未配置 / 正在连接 xx / 已连接 xx（ip）/ 连不上 xx：原因（第 N 次）。
-// 返回指向静态缓冲的指针，下一次调用前有效 —— **只给单任务用**（串口 CLI 请用
-// fnos_net_state_str_r：UI 和 CLI 同时读会互相截断对方正在读的串，审计 M09）。
-const char *fnos_net_state_str(void);
-// 可重入版本：写调用方的缓冲，UI 与串口各用各的，互不干扰。
+// 写调用方缓冲，UI 与串口各用各的，互不干扰（审计 M09）。
 void        fnos_net_state_str_r(char *out, size_t cap);
 // 机器可读的同一件事：界面要按状态换标题（"正在连接…" / "连接成功" / "没连上"），
 // 从中文串里反推状态是错的（改一次文案就崩）。
@@ -46,7 +43,7 @@ void        fnos_net_submit_reason_r(char *out, size_t cap);
 // 用户重新输入/换一个网络时清掉上一轮结论（提交进行中时不清，免得把"正在连接"抹掉）。
 void        fnos_net_submit_clear(void);
 // 当前正在用的 SSID（未配置时返回 ""）。配网卡上屏用，纯内存读。
-// 同 fnos_net_state_str：静态缓冲只给单任务用，可重入版本见 fnos_net_ssid_r。
+// 静态借用拷贝只给单任务串行调用；可重入版本见 fnos_net_ssid_r。
 const char *fnos_net_ssid(void);
 void        fnos_net_ssid_r(char *out, size_t cap);
 // 现场配网入口：串口命令与屏幕配网卡都走它。**只把凭据拷进待办缓冲就返回**，
@@ -59,8 +56,6 @@ bool        fnos_net_online(void);      // 拿到有效 IPv4 才算在线
 /* 链路代次：每次"拿到 IP"或"链路失效"都 +1。数据层按代次变化丢弃长连接与会话，
    所以依赖是单向的（data 读 net）；net 不再回调 data。纯内存读，任意任务可调。 */
 uint32_t    fnos_net_link_generation(void);
-// 旧借用API：静态副本，调用方须串行化调用及使用；离线为空，不借用事件写入数组。
-const char *fnos_net_ip(void);          // 点分 IPv4；离线时返回 ""
 int8_t      fnos_net_rssi(void);        // dBm；0 表示未知。纯内存读，UI 可随时调用
 
 // 下面两个只能在普通任务里调用（绝不能放在 LVGL 定时器或 esp_timer 回调里）：

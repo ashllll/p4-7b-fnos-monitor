@@ -2,9 +2,10 @@ menu "Board Support Package(ESP32-P4)"
 
     config BSP_ERROR_CHECK
         bool "Enable error check in BSP"
-        default y
+        default n
         help
-            Error check assert the application before returning the error code.
+            Error check asserts the application before returning the error code.
+            Disable this when the application handles display/touch failures.
             
     menu "I2C"
         config BSP_I2C_NUM

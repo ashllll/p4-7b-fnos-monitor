@@ -5,6 +5,8 @@ This file lives in fnOS's root-owned cmd directory, never in writable target.
 The child has no listener and accepts only R/T on an inherited socketpair.
 """
 import argparse
+import array
+import ctypes
 import errno
 import grp
 import http.client
@@ -13,6 +15,7 @@ import math
 import os
 import pwd
 import re
+import select
 import signal
 import socket
 import stat
@@ -252,13 +255,171 @@ def reader(sock, limit, parent_pid):
                          'error': '%s: %s' % (type(exc).__name__, exc)}
             finally:
                 signal.setitimer(signal.ITIMER_REAL, 0)
-            data = json.dumps(frame, separators=(',', ':')).encode()
+            try:
+                data = json.dumps(frame, separators=(',', ':')).encode()
+            except (TypeError, ValueError) as exc:
+                if command == b'T':
+                    cached_temperatures = None
+                data = json.dumps({'errno': errno.EINVAL,
+                                   'error': '%s: %s' % (type(exc).__name__, exc)},
+                                  separators=(',', ':')).encode()
             if len(data) > MAX_FRAME:
-                return
+                if command == b'T':
+                    cached_temperatures = None
+                data = json.dumps({'errno': errno.EMSGSIZE,
+                                   'error': 'OverflowError: container reader frame exceeds byte budget'},
+                                  separators=(',', ':')).encode()
             try:
                 sock.sendall(struct.pack('!I', len(data)) + data)
             except OSError:
                 return
+
+
+def _die_with_parent(parent_pid):
+    if sys.platform.startswith('linux'):
+        try:
+            ctypes.CDLL(None).prctl(1, int(signal.SIGKILL), 0, 0, 0)
+        except Exception:
+            pass
+    if os.getppid() != parent_pid:
+        os._exit(0)
+
+
+def _spawn_reader(control, limit, supervisor_pid):
+    parent, child = socket.socketpair()
+    try:
+        pid = os.fork()
+    except BaseException:
+        parent.close()
+        child.close()
+        raise
+    if pid == 0:
+        try:
+            parent.close()
+            control.close()
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            _die_with_parent(supervisor_pid)
+            reader(child, limit, supervisor_pid)
+        finally:
+            os._exit(0)
+    child.close()
+    return parent, pid
+
+
+def _exit_code(status):
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    if os.WIFSIGNALED(status):
+        return -os.WTERMSIG(status)
+    return 1
+
+
+def _supervise(server_pid, control, limit, supervisor_pid):
+    reader_pid = None
+    readers = set()
+    control_open = True
+
+    def reap_readers():
+        nonlocal reader_pid
+        for pid in list(readers):
+            try:
+                done, _ = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                done = pid
+            if done:
+                readers.discard(pid)
+                if pid == reader_pid:
+                    reader_pid = None
+
+    def stop_readers():
+        for pid in list(readers):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        deadline = time.monotonic() + 0.3
+        while readers and time.monotonic() < deadline:
+            reap_readers()
+            if readers:
+                time.sleep(0.01)
+
+    def forward(signum, frame):
+        try:
+            os.kill(server_pid, signum)
+        except ProcessLookupError:
+            pass
+
+    previous = {}
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        previous[signum] = signal.getsignal(signum)
+        signal.signal(signum, forward)
+    try:
+        while True:
+            reap_readers()
+            try:
+                found, status = os.waitpid(server_pid, os.WNOHANG)
+            except ChildProcessError:
+                return 1
+            if found:
+                return _exit_code(status)
+            if not control_open:
+                time.sleep(0.05)
+                continue
+            try:
+                readable, _, _ = select.select([control], [], [], 0.1)
+            except (InterruptedError, OSError):
+                continue
+            if not readable:
+                continue
+            try:
+                request = control.recv(16)
+            except (InterruptedError, socket.timeout):
+                continue
+            except OSError:
+                request = b''
+            if request != b'N':
+                control_open = False
+                try:
+                    control.sendall(b'E')
+                except OSError:
+                    pass
+                continue
+            reap_readers()
+            if reader_pid is not None:
+                try:
+                    os.kill(reader_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            try:
+                conn, pid = _spawn_reader(control, limit, supervisor_pid)
+            except OSError:
+                try:
+                    control.sendall(b'E')
+                except OSError:
+                    control_open = False
+                continue
+            readers.add(pid)
+            reader_pid = pid
+            try:
+                control.sendmsg([b'N'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                                           array.array('i', [conn.fileno()]))])
+            except OSError:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                control_open = False
+            finally:
+                conn.close()
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+        stop_readers()
+        try:
+            control.close()
+        except OSError:
+            pass
 
 
 def trusted_code(path):
@@ -389,37 +550,37 @@ def main():
         return
     if not all((args.server, args.python, args.log)) or (args.limit is not None and args.limit < 0):
         raise ValueError('invalid service arguments or container budget')
-    parent, child = socket.socketpair()
-    child_pid = os.fork()
-    if child_pid == 0:
-        parent.close()
+    control, server_control = socket.socketpair()
+    supervisor_pid = os.getpid()
+    server_pid = os.fork()
+    if server_pid == 0:
         try:
-            reader(child, args.limit, os.getppid())
-        finally:
-            os._exit(0)
-    child.close()
-    try:
-        os.setgroups([])
-        os.setgid(group.gr_gid)
-        os.setuid(user.pw_uid)
-        if os.getuid() == 0 or os.getgid() == 0:
-            raise PermissionError('privilege drop failed')
-        # Open a package-controlled log only AFTER the permanent privilege drop.
-        with open(args.log, 'a') as log:
-            os.dup2(log.fileno(), 1)
-            os.dup2(log.fileno(), 2)
-        parent.set_inheritable(True)
-        os.environ['NSC_DOCKER_READER_FD'] = str(parent.fileno())
-        os.environ['NSC_DOCKER_READER_PID'] = str(child_pid)
-        os.execv(args.python, [args.python, args.server, '--serve'])
-    finally:
-        parent.close()  # failed exec/drop: EOF makes the reader exit without extra privileges
-        os.waitpid(child_pid, 0)
+            control.close()
+            os.setgroups([])
+            os.setgid(group.gr_gid)
+            os.setuid(user.pw_uid)
+            if os.getuid() == 0 or os.getgid() == 0:
+                raise PermissionError('privilege drop failed')
+            # Open a package-controlled log only AFTER the permanent privilege drop.
+            with open(args.log, 'a') as log:
+                os.dup2(log.fileno(), 1)
+                os.dup2(log.fileno(), 2)
+            server_control.set_inheritable(True)
+            os.environ['NSC_DOCKER_CONTROL_FD'] = str(server_control.fileno())
+            os.environ['NSC_SERVICE_PID'] = str(supervisor_pid)
+            _die_with_parent(supervisor_pid)
+            os.execv(args.python, [args.python, args.server, '--serve'])
+        except BaseException as exc:
+            print('server startup failed: %s: %s' % (type(exc).__name__, exc),
+                  file=sys.stderr, flush=True)
+        os._exit(1)
+    server_control.close()
+    return _supervise(server_pid, control, args.limit, supervisor_pid)
 
 
 if __name__ == '__main__':
     try:
-        main()
+        sys.exit(main())
     except Exception as exc:
         print('startup failed: %s: %s' % (type(exc).__name__, exc), file=sys.stderr, flush=True)
         sys.exit(1)

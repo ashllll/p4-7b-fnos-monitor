@@ -53,7 +53,6 @@ int64_t esp_timer_get_time(void)
 size_t heap_caps_get_free_size(int caps) { (void)caps; return 214 * 1024; }
 size_t esp_get_free_heap_size(void)      { return 214 * 1024; }
 
-const char *fnos_net_ip(void)  { return "192.0.2.42"; }
 int8_t      fnos_net_rssi(void){ return -54; }   /* 0 = 未知 */
 
 /* ── Wi-Fi 替身 ────────────────────────────────────────────────────────
@@ -130,12 +129,6 @@ fnos_net_state_t fnos_net_state(void)
     if (s_wifi_on)            return FNOS_NET_ONLINE;
     if (s_wifi_reason[0])     return FNOS_NET_FAILED;
     return FNOS_NET_CONNECTING;
-}
-const char *fnos_net_state_str(void)
-{
-    static char b[160];
-    fnos_net_state_str_r(b, sizeof b);
-    return b;
 }
 void fnos_net_state_str_r(char *out, size_t cap)
 {

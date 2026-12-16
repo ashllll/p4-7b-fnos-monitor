@@ -92,6 +92,7 @@ class ConfigError(Exception):
 
 PAIR_ATTEMPT_LIMIT = 5                   # 每 IP 每窗口的配对尝试次数
 PAIR_ATTEMPT_WINDOW = 300.0
+PAIR_ATTEMPT_MAX_IPS = 1024              # 活跃来源 IP 上限，防伪造来源耗尽内存
 
 DEFAULT_CONFIG = {
     "_revision": 0,
@@ -440,17 +441,17 @@ class Log:
             self._lines.append(line)
             if len(self._lines) > self.tail:
                 del self._lines[:len(self._lines) - self.tail]
+            try:
+                if os.path.exists(self.path) and os.path.getsize(self.path) > 2 * 1024 * 1024:
+                    os.replace(self.path, self.path + ".1")
+                with open(self.path, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+            except Exception:                      # noqa: BLE001 - 日志失败不能拖垮服务
+                pass
         try:
             sys.stderr.write(line + "\n")
             sys.stderr.flush()
         except Exception:                          # noqa: BLE001
-            pass
-        try:
-            if os.path.exists(self.path) and os.path.getsize(self.path) > 2 * 1024 * 1024:
-                os.replace(self.path, self.path + ".1")
-            with open(self.path, "a", encoding="utf-8") as f:
-                f.write(line + "\n")
-        except Exception:                          # noqa: BLE001 - 日志失败不能拖垮服务
             pass
 
     def lines(self, n=200):
@@ -655,12 +656,21 @@ class State:
     def pair_allowed(self, ip):
         now = time.time()
         with self._lock:
-            hist = [t for t in self.pair_attempts.get(ip, []) if now - t < PAIR_ATTEMPT_WINDOW]
+            attempts = self.pair_attempts
+            for key, stamps in list(attempts.items()):
+                fresh = [t for t in stamps if now - t < PAIR_ATTEMPT_WINDOW]
+                if fresh:
+                    attempts[key] = fresh
+                else:
+                    del attempts[key]
+            hist = attempts.get(ip, [])
             if len(hist) >= PAIR_ATTEMPT_LIMIT:
-                self.pair_attempts[ip] = hist
                 return False, PAIR_ATTEMPT_WINDOW - (now - hist[0])
+            if ip not in attempts and len(attempts) >= PAIR_ATTEMPT_MAX_IPS:
+                oldest = min(attempts, key=lambda key: attempts[key][-1])
+                del attempts[oldest]
             hist.append(now)
-            self.pair_attempts[ip] = hist
+            attempts[ip] = hist
         return True, 0
 
     def try_pair(self, code, name, ip):
@@ -1867,7 +1877,9 @@ def main_with_exit_receipt(argv=None):
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as stream:
                     fd = None
-                    json.dump({"pid": os.getpid(), "code": result}, stream)
+                    owner = os.environ.get("NSC_SERVICE_PID", "")
+                    owner = int(owner) if owner.isdigit() and int(owner) > 0 else os.getpid()
+                    json.dump({"pid": owner, "code": result}, stream)
                     stream.flush()
                     os.fsync(stream.fileno())
                 os.replace(candidate, target)
