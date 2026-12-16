@@ -64,7 +64,7 @@ static int nvs_commit(nvs_handle_t h) {
 }
 static fnos_pair_cfg_t s_cfg;
 static bool s_provisioned;
-''' + '\n'.join(function(n) for n in ('has_cert','stored_cert_valid','nvs_load','nvs_barrier','nvs_save','nvs_wipe')) + r'''
+''' + '\n'.join(function(n) for n in ('copy_cfg_text','cfg_defaults','has_cert','stored_cert_valid','nvs_load','nvs_barrier','nvs_save','nvs_wipe')) + r'''
 static fnos_pair_cfg_t old_cfg, next_cfg;
 static Store initial;
 static void set_cfg(fnos_pair_cfg_t *c,const char *host,const char *token,int port,bool tls) {

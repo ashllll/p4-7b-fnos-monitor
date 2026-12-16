@@ -38,7 +38,7 @@ static atomic_bool block_http, entered_http, release_http;
 static pthread_mutex_t mutex=PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t *s_lock=&mutex;
 static void *s_task=(void *)1;
-static bool fail_lock, s_request_busy, s_accept, s_cancel_requested, s_provisioned;
+static bool fail_lock, s_request_busy, s_accept, s_cancel_requested, s_commit_decided, s_provisioned;
 static int s_act;
 static char s_code[16], s_pend_code[16];
 static fnos_pair_cfg_t s_cfg;
@@ -87,7 +87,7 @@ static void do_pair(void) {
 }
 static void do_forget(void) { assert(s_request_busy); forgotten++; pending_clear(); set_view(FNOS_PAIR_UNPROVISIONED,"fixture forgotten"); }
 static void reset(void) {
-    mode=GOOD; s_act=ACT_NONE; s_request_busy=false; s_accept=false; s_cancel_requested=false; s_provisioned=false; fail_lock=false;
+    mode=GOOD; s_act=ACT_NONE; s_request_busy=false; s_accept=false; s_cancel_requested=false; s_commit_decided=false; s_provisioned=false; fail_lock=false;
     paired=forgotten=notified=calls=0; block_http=entered_http=release_http=false;
     pending_clear(); memset(&s_view,0,sizeof s_view); memset(&s_cfg,0,sizeof s_cfg);
     strcpy(s_cfg.host,"fixture.invalid"); s_cfg.port=8798;

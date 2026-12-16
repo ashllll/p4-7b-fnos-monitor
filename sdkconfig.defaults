@@ -77,6 +77,8 @@ CONFIG_LV_BUILD_EXAMPLES=n
 # （官方 11_esp_brookesia_phone 示例自带的 2 在真机上起不来，其 README 也承认
 #   CI 只验证编译、运行时行为需真机验证。）
 CONFIG_BSP_LCD_DPI_BUFFER_NUMS=3
+# 显示/触摸初始化失败要返回给应用处理，不能在 BSP 内 abort 造成重启循环。
+# CONFIG_BSP_ERROR_CHECK is not set
 # 板载 C6 走 SDIO（复位脚 GPIO54），不是 SPI。旧 sdkconfig 喂给新 IDF 时，
 # choice ESP_HOSTED_HOST_INTERFACE 的依赖在首轮求值短暂为假，confgen 会静默
 # 退回 SPI 默认值并写回 sdkconfig：C6 从此完全不回话，app_main 卡在 esp_wifi_init

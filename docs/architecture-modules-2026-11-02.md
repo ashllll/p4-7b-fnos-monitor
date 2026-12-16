@@ -219,7 +219,7 @@ ELF SHA-256），供 `tools/audit125/soak72.py` 采集；该心跳不等同于�
 
 `esp_wifi_*` 是板载 C6 走 ESP-Hosted 的**同步 RPC，最坏阻塞 5 秒**。它只能在普通任务里调，
 **绝不能在 LVGL 定时器或 esp_timer 回调里调**。所以扫描是 `fnos_net_scan_request()` 只入队、由
-`fnos_poll` 任务调用 `fnos_net_service()` 真正执行。同理 `fnos_net_state_str()` 返回静态缓冲、只可单任务使用，要重入用 `_r` 版本。
+`fnos_poll` 任务调用 `fnos_net_service()` 真正执行。可重入读取使用 `fnos_net_state_str_r()` 写调用方缓冲；旧的未使用静态串接口已移除。
 
 **配对：信任锚点不由服务器给**
 

@@ -21,6 +21,7 @@ fnos_host_checks() {
   "$@" "停止失败时不删记录、不写配置（M21/M25/M26）" bash nas/fpk/test_process_lifecycle.sh
   "$@" "配网提交代次、迟到事件与 RPC 失败" python3 tools/test_wifi_submission.py
   "$@" "触摸探测重试与无触摸降级启动（无设备）" python3 tools/test_touch_startup.py
+  "$@" "USB Host 任务清理、停止与重试（无设备）" python3 -W error::ResourceWarning tools/test_usb_host.py
   "$@" "报告入口错误传播与未完成状态（纯桩）" python3 -W error::ResourceWarning tools/test_report_entry.py
   "$@" "空原因集合与缺预览配置负控" python3 tools/test_host_gate_failures.py
   "$@" "发布配置恢复与工具失败边界（无设备）" python3 -W error::ResourceWarning tools/test_gate_failures.py
@@ -61,6 +62,7 @@ fnos_host_checks() {
   "$@" "MPT 温度超时与只读协议" python3 nas/fpk/test_mpt_temperature.py
   "$@" "温度命名、去重与分区跳过（假 sysfs）" python3 nas/fpk/temps_check.py
   "$@" "磁盘与容器指标质量" python3 nas/fpk/test_metrics.py
+  "$@" "Docker/MPT 读取通道超时、退出与超限恢复（无 NAS）" python3 nas/fpk/test_docker_recovery.py
   "$@" "TLS 接收超时隔离" python3 nas/fpk/tls_accept_check.py
   "$@" "UI 数据读取锁竞争与恢复" python3 tools/test_data_lock.py
   "$@" "HTTP 连接复用、半截响应与重连（无设备）" python3 tools/test_http_connection.py

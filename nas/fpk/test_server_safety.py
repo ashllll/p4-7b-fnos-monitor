@@ -1864,6 +1864,98 @@ class ExitReceiptSafety(unittest.TestCase):
             self.assertFalse(receipt.exists());self.assertFalse(list(Path(tmp).glob('.service-exit-*')))
             with patch.object(m,'main',return_value=0):self.assertEqual(m.main_with_exit_receipt(['--check-port','12345']),0)
             self.assertFalse(receipt.exists())
+            with patch.dict(os.environ,{'NSC_SERVICE_PID':'4242'}):
+                with patch.object(m,'main',return_value=0):m.main_with_exit_receipt(['--serve'])
+                self.assertEqual(json.loads(receipt.read_text()),{'pid':4242,'code':0})
+            with patch.dict(os.environ,{'NSC_SERVICE_PID':'invalid'}):
+                with patch.object(m,'main',return_value=0):m.main_with_exit_receipt(['--serve'])
+                self.assertEqual(json.loads(receipt.read_text()),{'pid':os.getpid(),'code':0})
+
+class PairAttemptAndLogSafety(unittest.TestCase):
+    def test_pair_attempts_expire_rate_limit_and_bounded_sources(self):
+        state = m.State(copy.deepcopy(m.DEFAULT_CONFIG))
+        with patch.object(m.time, 'time', return_value=1000.0):
+            for _ in range(m.PAIR_ATTEMPT_LIMIT):
+                self.assertEqual(state.pair_allowed('ip-a'), (True, 0))
+            ok, retry = state.pair_allowed('ip-a')
+            self.assertFalse(ok)
+            self.assertAlmostEqual(retry, m.PAIR_ATTEMPT_WINDOW)
+            with patch.object(m, 'PAIR_ATTEMPT_MAX_IPS', 3):
+                for ip in ('ip-b', 'ip-c'):
+                    self.assertEqual(state.pair_allowed(ip), (True, 0))
+                self.assertEqual(len(state.pair_attempts), 3)
+                self.assertEqual(state.pair_allowed('ip-d'), (True, 0))
+                self.assertEqual(len(state.pair_attempts), 3)
+                self.assertNotIn('ip-a', state.pair_attempts)
+                self.assertIn('ip-d', state.pair_attempts)
+        with patch.object(m.time, 'time', return_value=1000.0 + m.PAIR_ATTEMPT_WINDOW + 1):
+            self.assertEqual(state.pair_allowed('ip-e'), (True, 0))
+            self.assertEqual(set(state.pair_attempts), {'ip-e'})
+
+    def test_pair_attempts_rate_limit_is_atomic_across_threads(self):
+        state = m.State(copy.deepcopy(m.DEFAULT_CONFIG))
+        start = threading.Barrier(9)
+        results = []
+        results_lock = threading.Lock()
+
+        def worker():
+            start.wait()
+            allowed = 0
+            for _ in range(20):
+                if state.pair_allowed('same-ip')[0]:
+                    allowed += 1
+            with results_lock:
+                results.append(allowed)
+
+        with patch.object(m.time, 'time', return_value=2000.0):
+            workers = [threading.Thread(target=worker) for _ in range(8)]
+            for worker in workers:
+                worker.start()
+            start.wait()
+            for worker in workers:
+                worker.join(timeout=5)
+                self.assertFalse(worker.is_alive())
+        self.assertEqual(sum(results), m.PAIR_ATTEMPT_LIMIT)
+        self.assertEqual(len(state.pair_attempts['same-ip']), m.PAIR_ATTEMPT_LIMIT)
+
+    def test_log_rotation_and_append_are_serialized(self):
+        import tempfile, time
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'service.log'
+            old = b'x' * (2 * 1024 * 1024 + 10)
+            path.write_bytes(old)
+            logger = m.Log(str(path), tail=1000)
+            real_replace = m.os.replace
+            rotated = threading.Event()
+
+            def slow_replace(src, dst):
+                if not rotated.is_set():
+                    rotated.set()
+                    time.sleep(0.05)
+                return real_replace(src, dst)
+
+            count = 16
+            start = threading.Barrier(count + 1)
+
+            def worker(i):
+                start.wait()
+                logger('line-%d', i)
+
+            with patch.object(m.os, 'replace', side_effect=slow_replace):
+                workers = [threading.Thread(target=worker, args=(i,)) for i in range(count)]
+                for worker in workers:
+                    worker.start()
+                start.wait()
+                for worker in workers:
+                    worker.join(timeout=5)
+                    self.assertFalse(worker.is_alive())
+            self.assertEqual(Path(str(path) + '.1').read_bytes(), old)
+            current = path.read_text(encoding='utf-8').splitlines()
+            self.assertEqual(len(current), count)
+            for i in range(count):
+                self.assertEqual(sum(line.endswith(' line-%d' % i) for line in current), 1)
+            self.assertEqual(len(logger.lines(100)), count)
+
 
 if __name__ == '__main__':
     unittest.main()

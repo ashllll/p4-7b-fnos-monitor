@@ -93,7 +93,8 @@ static _Atomic(TaskHandle_t) s_task;
 
 // 请求槽：UI 侧写字段再置动作，任务侧在锁里取走并清零
 static int  s_act;
-static bool s_cancel_requested;  // 同锁投递；worker 在网络与持久化边界检查。
+static bool s_cancel_requested;  // 同锁投递；worker 在提交点锁内检查。
+static bool s_commit_decided;    // 提交点之后不再响应取消，NVS 与最终视图必须一致。
 static bool s_request_busy;  // 同锁保留单个请求直到 worker 完成，禁止覆盖进行中的动作。
 static bool s_accept;
 static char s_code[16];
@@ -563,14 +564,30 @@ static bool stored_cert_valid(const char *pem)
     return valid;
 }
 
-static bool nvs_load(void)
+static void copy_cfg_text(char *dst, size_t cap, const char *src)
+{
+    if (!cap) return;
+    size_t i = 0;
+    while (i + 1 < cap && src[i]) {
+        dst[i] = src[i];
+        ++i;
+    }
+    dst[i] = '\0';
+}
+
+static void cfg_defaults(void)
 {
     memset(&s_cfg, 0, sizeof(s_cfg));
-    snprintf(s_cfg.host, sizeof(s_cfg.host), "%s", FNOS_HOST);
+    copy_cfg_text(s_cfg.host, sizeof(s_cfg.host), FNOS_HOST);
     s_cfg.port = FNOS_PORT;
+    copy_cfg_text(s_cfg.token, sizeof(s_cfg.token), FNOS_TOKEN);
     s_cfg.tls = false;
-    snprintf(s_cfg.token, sizeof(s_cfg.token), "%s", FNOS_TOKEN);
     s_provisioned = false;
+}
+
+static bool nvs_load(void)
+{
+    cfg_defaults();
 
     nvs_handle_t h;
     esp_err_t opened = nvs_open(NVS_NS, NVS_READONLY, &h);
@@ -583,20 +600,16 @@ static bool nvs_load(void)
         nvs_close(h);
         goto failed;
     }
-    char host[sizeof(s_cfg.host)] = {0};
-    size_t hlen = sizeof(host);
-    char token[sizeof(s_cfg.token)] = {0};
-    size_t tlen = sizeof(token);
+    size_t hlen = sizeof(s_cfg.host);
+    size_t tlen = sizeof(s_cfg.token);
     int32_t port = 0;
-    char cert[FNOS_PAIR_PEM_MAX] = {0};
-    size_t clen = sizeof(cert);
-    char fp[FNOS_PAIR_FP_MAX] = {0};
-    size_t flen = sizeof(fp);
-    esp_err_t eh = nvs_get_str(h, KEY_HOST, host, &hlen);
+    size_t clen = sizeof(s_cfg.cert_pem);
+    size_t flen = sizeof(s_cfg.fingerprint);
+    esp_err_t eh = nvs_get_str(h, KEY_HOST, s_cfg.host, &hlen);
     esp_err_t ep = nvs_get_i32(h, KEY_PORT, &port);
-    esp_err_t et = nvs_get_str(h, KEY_TOKEN, token, &tlen);
-    esp_err_t ec = nvs_get_str(h, KEY_CERT, cert, &clen);
-    esp_err_t ef = nvs_get_str(h, KEY_FP, fp, &flen);
+    esp_err_t et = nvs_get_str(h, KEY_TOKEN, s_cfg.token, &tlen);
+    esp_err_t ec = nvs_get_str(h, KEY_CERT, s_cfg.cert_pem, &clen);
+    esp_err_t ef = nvs_get_str(h, KEY_FP, s_cfg.fingerprint, &flen);
     nvs_close(h);
     if (eh == ESP_ERR_NVS_NOT_FOUND && ep == ESP_ERR_NVS_NOT_FOUND &&
         et == ESP_ERR_NVS_NOT_FOUND && ec == ESP_ERR_NVS_NOT_FOUND &&
@@ -605,26 +618,25 @@ static bool nvs_load(void)
         return true; // Legacy empty namespace or completed guarded erase.
     }
     if (em == ESP_OK && txn != NVS_TXN_READY) goto failed;
-    if (eh != ESP_OK || ep != ESP_OK || et != ESP_OK || !host[0] || !token[0] ||
+    if (eh != ESP_OK || ep != ESP_OK || et != ESP_OK || !s_cfg.host[0] || !s_cfg.token[0] ||
         port < 1 || port > 65535) goto failed;
     bool tls = ec == ESP_OK;
     if (tls) {
-        if (ef != ESP_OK || !fp[0] || !stored_cert_valid(cert)) goto failed;
+        if (ef != ESP_OK || !s_cfg.fingerprint[0] || !stored_cert_valid(s_cfg.cert_pem)) goto failed;
     } else if (ec != ESP_ERR_NVS_NOT_FOUND || ef != ESP_ERR_NVS_NOT_FOUND) {
         goto failed; // An orphan fingerprint or an unreadable cert cannot become HTTP.
     }
-    snprintf(s_cfg.host, sizeof(s_cfg.host), "%s", host);
     s_cfg.port = (int)port;
-    snprintf(s_cfg.token, sizeof(s_cfg.token), "%s", token);
     s_cfg.tls = tls;
-    if (tls) {
-        snprintf(s_cfg.cert_pem, sizeof(s_cfg.cert_pem), "%s", cert);
-        snprintf(s_cfg.fingerprint, sizeof(s_cfg.fingerprint), "%s", fp);
+    if (!tls) {
+        memset(s_cfg.cert_pem, 0, sizeof(s_cfg.cert_pem));
+        memset(s_cfg.fingerprint, 0, sizeof(s_cfg.fingerprint));
     }
     s_provisioned = true;
     return true;
 failed:
     /* Keep the address for recovery, but publish no usable generation or credential. */
+    cfg_defaults();
     memset(s_cfg.token, 0, sizeof(s_cfg.token));
     ESP_LOGE(TAG, "stored pairing configuration unavailable; telemetry disabled");
     return false;
@@ -929,25 +941,26 @@ static void do_pair(void)
     }
     free(rx);
 
-    /* 审计 B27：NVS 写在锁外——flash 提交要几百毫秒，持锁期间 getter
-       （portMAX_DELAY）全被卡住，UI 跟着冻。唯一写者是配对任务，先落盘
-       再短暂持锁发布即可；发布前锁拿不到（仅 s_lock 未初始化）时重试配对
-       会重走 nvs_save，写同一份凭据，幂等无害。 */
-    if (s_cancel_requested)
-        return; /* 落盘前先看取消，否则取消的配对会留在 NVS 里重启复活。
-                   落盘这几百毫秒里才到达的取消由锁内复检拦下：那种情况下
-                   NVS 已有凭据而内存未发布，重试配对写同一份，无碍。 */
-    if (!nvs_save(next)) {
-        set_view_fault(FNOS_PAIR_FAILED, "证书已获取，但写入本地存储器失败", FNOS_PAIR_FAULT_STORAGE);
-        return;
-    }
+    /* 提交点：锁内决定后，NVS 落盘和内存发布都不可再被取消撤回；
+       落盘仍在锁外，flash 提交的几百毫秒里 getter 不被卡住。 */
     if (!s_lock || xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) {
-        ESP_LOGE(TAG, "pair commit lock unavailable after NVS save");
+        ESP_LOGE(TAG, "pair commit lock unavailable before NVS save");
         set_view_fault(FNOS_PAIR_FAILED, "配对失败，请重试", FNOS_PAIR_FAULT_STORAGE);
         return;
     }
     if (s_cancel_requested) {
         xSemaphoreGive(s_lock);
+        return;
+    }
+    s_commit_decided = true;
+    xSemaphoreGive(s_lock);
+    if (!nvs_save(next)) {
+        set_view_fault(FNOS_PAIR_FAILED, "证书已获取，但写入本地存储器失败", FNOS_PAIR_FAULT_STORAGE);
+        return;
+    }
+    if (!s_lock || xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) {
+        ESP_LOGE(TAG, "pair publish lock unavailable after NVS save");
+        set_view_fault(FNOS_PAIR_FAILED, "配对失败，请重试", FNOS_PAIR_FAULT_STORAGE);
         return;
     }
     s_cfg = *next;
@@ -997,7 +1010,7 @@ static void do_forget(void)
 // 调用方持状态锁：取消处理与释放 busy 必须是同一次发布，不能丢失迟到取消。
 static void pair_finish_locked(void)
 {
-    if (s_cancel_requested) {
+    if (s_cancel_requested && !s_commit_decided) {
         pending_clear();
         if (s_view.state != FNOS_PAIR_PROVISIONED) {
             if (s_provisioned) {
@@ -1009,6 +1022,7 @@ static void pair_finish_locked(void)
         }
     }
     s_cancel_requested = false;
+    s_commit_decided = false;
     s_request_busy = false;
 }
 
@@ -1190,6 +1204,7 @@ static void post_action(int act)
     }
     s_request_busy = true;
     s_cancel_requested = false;
+    s_commit_decided = false;
     s_act = act;
     xSemaphoreGive(s_lock);
     xTaskNotifyGive(s_task);
@@ -1214,6 +1229,7 @@ void fnos_pair_begin(const char *code)
     }
     s_request_busy = true;
     s_cancel_requested = false;
+    s_commit_decided = false;
     snprintf(s_code, sizeof(s_code), "%s", code ? code : "");
     s_act = ACT_FETCH;
     set_view_locked(FNOS_PAIR_FETCHING, "正在配对…");
@@ -1242,6 +1258,7 @@ void fnos_pair_confirm(bool accept)
     }
     s_request_busy = true;
     s_cancel_requested = !accept;
+    s_commit_decided = false;
     s_accept = accept;
     s_act = ACT_CONFIRM;
     s_view.state = accept ? FNOS_PAIR_PAIRING : FNOS_PAIR_UNPROVISIONED;

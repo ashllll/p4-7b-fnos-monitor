@@ -29,6 +29,7 @@
 #include "esp_codec_dev_defaults.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 
 static const char *TAG = "ESP32_P4_EV";
 
@@ -43,7 +44,11 @@ static lv_indev_t *disp_indev = NULL;
 
 sdmmc_card_t *bsp_sdcard = NULL; // Global uSD card handler
 static bool i2c_initialized = false;
-static TaskHandle_t usb_host_task; // USB Host Library task
+static TaskHandle_t usb_host_task = NULL; // USB Host Library task
+static StaticSemaphore_t usb_host_stopped_storage;
+static SemaphoreHandle_t usb_host_stopped = NULL;
+static bool usb_host_installed = false;
+static bool usb_host_stop_requested = false;
 #if (ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 3, 0))
 static i2c_master_bus_handle_t i2c_handle = NULL; // I2C Handle
 #endif
@@ -389,54 +394,77 @@ esp_err_t bsp_display_backlight_on(void)
     return bsp_display_brightness_set(100);
 }
 
-static esp_err_t bsp_enable_dsi_phy_power(void)
+static esp_err_t bsp_set_dsi_phy_power(bool enable)
 {
 #if BSP_MIPI_DSI_PHY_PWR_LDO_CHAN > 0
-    // Turn on the power for MIPI DSI PHY, so it can go from "No Power" state to "Shutdown" state
     static esp_ldo_channel_handle_t phy_pwr_chan = NULL;
-    esp_ldo_channel_config_t ldo_cfg = {
-        .chan_id = BSP_MIPI_DSI_PHY_PWR_LDO_CHAN,
-        .voltage_mv = BSP_MIPI_DSI_PHY_PWR_LDO_VOLTAGE_MV,
-    };
-    ESP_RETURN_ON_ERROR(esp_ldo_acquire_channel(&ldo_cfg, &phy_pwr_chan), TAG, "Acquire LDO channel for DPHY failed");
-    ESP_LOGI(TAG, "MIPI DSI PHY Powered on");
+    if (enable) {
+        if (phy_pwr_chan) return ESP_OK;
+        // Turn on the power for MIPI DSI PHY, so it can go from "No Power" state to "Shutdown" state
+        esp_ldo_channel_config_t ldo_cfg = {
+            .chan_id = BSP_MIPI_DSI_PHY_PWR_LDO_CHAN,
+            .voltage_mv = BSP_MIPI_DSI_PHY_PWR_LDO_VOLTAGE_MV,
+        };
+        esp_err_t err = esp_ldo_acquire_channel(&ldo_cfg, &phy_pwr_chan);
+        if (err != ESP_OK) {
+            phy_pwr_chan = NULL;
+            return err;
+        }
+        ESP_LOGI(TAG, "MIPI DSI PHY Powered on");
+    } else if (phy_pwr_chan) {
+        esp_err_t err = esp_ldo_release_channel(phy_pwr_chan);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Release LDO channel for DPHY failed: %d", (int)err);
+        }
+        phy_pwr_chan = NULL;
+    }
+#else
+    (void)enable;
 #endif // BSP_MIPI_DSI_PHY_PWR_LDO_CHAN > 0
 
     return ESP_OK;
 }
 
+static void bsp_display_release_lcd(esp_lcd_panel_handle_t panel, esp_lcd_panel_io_handle_t io,
+                                    esp_lcd_dsi_bus_handle_t bus)
+{
+    if (panel) (void)esp_lcd_panel_del(panel);
+    if (io) (void)esp_lcd_panel_io_del(io);
+    if (bus) (void)esp_lcd_del_dsi_bus(bus);
+    (void)bsp_set_dsi_phy_power(false);
+}
+
 esp_err_t bsp_display_new(const bsp_display_config_t *config, esp_lcd_panel_handle_t *ret_panel, esp_lcd_panel_io_handle_t *ret_io)
 {
-    esp_err_t ret = ESP_OK;
-    bsp_lcd_handles_t handles;
-    ret = bsp_display_new_with_handles(config, &handles);
-
-    *ret_panel = handles.panel;
-    *ret_io = handles.io;
-
+    bsp_lcd_handles_t handles = { 0 };
+    esp_err_t ret = bsp_display_new_with_handles(config, &handles);
+    *ret_panel = ret == ESP_OK ? handles.panel : NULL;
+    *ret_io = ret == ESP_OK ? handles.io : NULL;
     return ret;
 }
 
 esp_err_t bsp_display_new_with_handles(const bsp_display_config_t *config, bsp_lcd_handles_t *ret_handles)
 {
+    (void)config;
     esp_err_t ret = ESP_OK;
+    esp_lcd_dsi_bus_handle_t mipi_dsi_bus = NULL;
+    esp_lcd_panel_io_handle_t io = NULL;
+    esp_lcd_panel_handle_t disp_panel = NULL;
 
-    ESP_RETURN_ON_ERROR(bsp_display_brightness_init(), TAG, "Brightness init failed");
-    ESP_RETURN_ON_ERROR(bsp_enable_dsi_phy_power(), TAG, "DSI PHY power failed");
+    ESP_GOTO_ON_ERROR(bsp_display_brightness_init(), err, TAG, "Brightness init failed");
+    ESP_GOTO_ON_ERROR(bsp_set_dsi_phy_power(true), err, TAG, "DSI PHY power failed");
 
     /* create MIPI DSI bus first, it will initialize the DSI PHY as well */
-    esp_lcd_dsi_bus_handle_t mipi_dsi_bus;
     esp_lcd_dsi_bus_config_t bus_config = {
         .bus_id = 0,
         .num_data_lanes = BSP_LCD_MIPI_DSI_LANE_NUM,
         .phy_clk_src = 0,
         .lane_bit_rate_mbps = BSP_LCD_MIPI_DSI_LANE_BITRATE_MBPS,
     };
-    ESP_RETURN_ON_ERROR(esp_lcd_new_dsi_bus(&bus_config, &mipi_dsi_bus), TAG, "New DSI bus init failed");
+    ESP_GOTO_ON_ERROR(esp_lcd_new_dsi_bus(&bus_config, &mipi_dsi_bus), err, TAG, "New DSI bus init failed");
 
     ESP_LOGI(TAG, "Install MIPI DSI LCD control panel");
     // we use DBI interface to send LCD commands and parameters
-    esp_lcd_panel_io_handle_t io;
     esp_lcd_dbi_io_config_t dbi_config = {
         .virtual_channel = 0,
         .lcd_cmd_bits = 8,   // according to the LCD ILI9881C spec
@@ -444,7 +472,6 @@ esp_err_t bsp_display_new_with_handles(const bsp_display_config_t *config, bsp_l
     };
     ESP_GOTO_ON_ERROR(esp_lcd_new_panel_io_dbi(mipi_dsi_bus, &dbi_config, &io), err, TAG, "New panel IO failed");
 
-    esp_lcd_panel_handle_t disp_panel = NULL;
     // create EK79007 control panel
     ESP_LOGI(TAG, "Install EK79007 LCD control panel");
 
@@ -492,18 +519,7 @@ esp_err_t bsp_display_new_with_handles(const bsp_display_config_t *config, bsp_l
     return ret;
 
 err:
-    if (disp_panel)
-    {
-        esp_lcd_panel_del(disp_panel);
-    }
-    if (io)
-    {
-        esp_lcd_panel_io_del(io);
-    }
-    if (mipi_dsi_bus)
-    {
-        esp_lcd_del_dsi_bus(mipi_dsi_bus);
-    }
+    bsp_display_release_lcd(disp_panel, io, mipi_dsi_bus);
     return ret;
 }
 
@@ -570,10 +586,10 @@ esp_err_t bsp_touch_new(const bsp_touch_config_t *config, esp_lcd_touch_handle_t
 }
 
 #if (BSP_CONFIG_NO_GRAPHIC_LIB == 0)
-static lv_display_t *bsp_display_lcd_init(const bsp_display_cfg_t *cfg)
+static lv_display_t *bsp_display_lcd_init(const bsp_display_cfg_t *cfg, bsp_lcd_handles_t *out_handles)
 {
     assert(cfg != NULL);
-    bsp_lcd_handles_t lcd_panels;
+    bsp_lcd_handles_t lcd_panels = { 0 };
     BSP_ERROR_CHECK_RETURN_NULL(bsp_display_new_with_handles(NULL, &lcd_panels));
 
     /* Add LCD screen */
@@ -602,7 +618,13 @@ static lv_display_t *bsp_display_lcd_init(const bsp_display_cfg_t *cfg)
         .tear_avoid_mode = cfg->tear_avoid_mode,
     };
 
-    return esp_lv_adapter_register_display(&disp_cfg);
+    lv_display_t *disp = esp_lv_adapter_register_display(&disp_cfg);
+    if (!disp) {
+        bsp_display_release_lcd(lcd_panels.panel, lcd_panels.io, lcd_panels.mipi_dsi_bus);
+        return NULL;
+    }
+    *out_handles = lcd_panels;
+    return disp;
 }
 
 static lv_indev_t *bsp_display_indev_init(const bsp_display_cfg_t *cfg, lv_display_t *disp)
@@ -643,13 +665,21 @@ lv_display_t *bsp_display_start(void)
 lv_display_t *bsp_display_start_with_config(bsp_display_cfg_t *cfg)
 {
     lv_display_t *disp;
+    bsp_lcd_handles_t display_handles = { 0 };
 
     assert(cfg != NULL);
     BSP_ERROR_CHECK_RETURN_NULL(esp_lv_adapter_init(&cfg->lv_adapter_cfg));
 
-    BSP_ERROR_CHECK_RETURN_NULL(bsp_display_brightness_init());
+    if (bsp_display_brightness_init() != ESP_OK) {
+        (void)esp_lv_adapter_deinit();
+        return NULL;
+    }
 
-    BSP_NULL_CHECK(disp = bsp_display_lcd_init(cfg), NULL);
+    disp = bsp_display_lcd_init(cfg, &display_handles);
+    if (disp == NULL) {
+        (void)esp_lv_adapter_deinit();
+        return NULL;
+    }
 
     /* Touch is optional for this display: if the GT911 still does not answer,
      * start the panel anyway so the dashboard and data collection keep running.
@@ -659,7 +689,14 @@ lv_display_t *bsp_display_start_with_config(bsp_display_cfg_t *cfg)
         ESP_LOGW(TAG, "Touch input unavailable; starting display without touch");
     }
 
-    ESP_ERROR_CHECK(esp_lv_adapter_start());
+    esp_err_t start_err = esp_lv_adapter_start();
+    if (start_err != ESP_OK) {
+        ESP_LOGE(TAG, "LVGL adapter start failed: %d", (int)start_err);
+        (void)esp_lv_adapter_deinit();
+        disp_indev = NULL;
+        bsp_display_release_lcd(display_handles.panel, display_handles.io, display_handles.mipi_dsi_bus);
+        return NULL;
+    }
 
     return disp;
 }
@@ -688,26 +725,43 @@ void bsp_display_unlock(void)
 
 static void usb_lib_task(void *arg)
 {
-    while (1)
+    (void)arg;
+    while (ulTaskNotifyTake(pdTRUE, 0) == 0)
     {
-        // Start handling system events
-        uint32_t event_flags;
-        usb_host_lib_handle_events(portMAX_DELAY, &event_flags);
+        // A finite wait lets stop be observed even if an unblock is lost.
+        uint32_t event_flags = 0;
+        esp_err_t err = usb_host_lib_handle_events(pdMS_TO_TICKS(100), &event_flags);
+        if (err != ESP_OK && err != ESP_ERR_TIMEOUT)
+        {
+            ESP_LOGE(TAG, "USB: Event handling failed: %d", (int)err);
+        }
         if (event_flags & USB_HOST_LIB_EVENT_FLAGS_NO_CLIENTS)
         {
-            ESP_ERROR_CHECK(usb_host_device_free_all());
+            esp_err_t free_err = usb_host_device_free_all();
+            if (free_err != ESP_OK && free_err != ESP_ERR_NOT_FINISHED)
+            {
+                ESP_LOGE(TAG, "USB: Freeing devices failed: %d", (int)free_err);
+            }
         }
         if (event_flags & USB_HOST_LIB_EVENT_FLAGS_ALL_FREE)
         {
             ESP_LOGI(TAG, "USB: All devices freed");
             // Continue handling USB events to allow device reconnection
-            // The only way this task can be stopped is by calling bsp_usb_host_stop()
         }
     }
+    xSemaphoreGive(usb_host_stopped);
+    vTaskDelete(NULL);
 }
 
 esp_err_t bsp_usb_host_start(bsp_usb_host_power_mode_t mode, bool limit_500mA)
 {
+    (void)mode;
+    (void)limit_500mA;
+    if (usb_host_task != NULL || usb_host_installed)
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
+
     // Install USB Host driver. Should only be called once in entire application
     ESP_LOGI(TAG, "Installing USB Host");
     const usb_host_config_t host_config = {
@@ -716,11 +770,26 @@ esp_err_t bsp_usb_host_start(bsp_usb_host_power_mode_t mode, bool limit_500mA)
     };
     BSP_ERROR_CHECK_RETURN_ERR(usb_host_install(&host_config));
 
+    usb_host_stopped = xSemaphoreCreateBinaryStatic(&usb_host_stopped_storage);
+    usb_host_installed = true;
+    usb_host_stop_requested = false;
+
     // Create a task that will handle USB library events
     if (xTaskCreate(usb_lib_task, "usb_lib", 4096, NULL, 10, &usb_host_task) != pdTRUE)
     {
+        usb_host_task = NULL;
+        usb_host_stopped = NULL;
+        usb_host_stop_requested = false;
+        usb_host_installed = false;
         ESP_LOGE(TAG, "Creating USB host lib task failed");
-        abort();
+        esp_err_t cleanup_err = usb_host_uninstall();
+        if (cleanup_err != ESP_OK)
+        {
+            usb_host_installed = true;
+            ESP_LOGE(TAG, "USB: Uninstall after task creation failure failed: %d", (int)cleanup_err);
+            return cleanup_err;
+        }
+        return ESP_ERR_NO_MEM;
     }
 
     return ESP_OK;
@@ -728,11 +797,35 @@ esp_err_t bsp_usb_host_start(bsp_usb_host_power_mode_t mode, bool limit_500mA)
 
 esp_err_t bsp_usb_host_stop(void)
 {
-    usb_host_uninstall();
-    if (usb_host_task)
+    if (usb_host_task != NULL)
     {
-        vTaskSuspend(usb_host_task);
-        vTaskDelete(usb_host_task);
+        if (!usb_host_stop_requested)
+        {
+            usb_host_stop_requested = true;
+            (void)xTaskNotifyGive(usb_host_task);
+        }
+        (void)usb_host_lib_unblock();
+        if (usb_host_stopped == NULL ||
+            xSemaphoreTake(usb_host_stopped, pdMS_TO_TICKS(1000)) != pdTRUE)
+        {
+            ESP_LOGE(TAG, "USB: Event task did not stop");
+            return ESP_ERR_TIMEOUT;
+        }
+        usb_host_task = NULL;
+        usb_host_stopped = NULL;
+        usb_host_stop_requested = false;
     }
+
+    if (!usb_host_installed)
+    {
+        return ESP_OK;
+    }
+    esp_err_t err = usb_host_uninstall();
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "USB: Uninstall failed: %d", (int)err);
+        return err;
+    }
+    usb_host_installed = false;
     return ESP_OK;
 }

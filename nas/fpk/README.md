@@ -6,7 +6,7 @@
 
 从仓库根目录获取 [nasscreencompanion.fpk](nasscreencompanion.fpk)（`bash nas/fpk/build.sh` 产出）；早期版本的大小与 SHA-256 见 [1.2.4 发布记录](../../docs/release-1.2.4.md)。固件构建、Wi-Fi 与端点配置见 [项目 README](../../README.md)，独立 SSH/systemd 采集器见 [nas/README.md](../README.md)。本应用默认 HTTPS 8798，独立采集器默认 HTTP 8799；`nas/install.sh` 不用于安装本 FPK。
 
-管理服务使用普通包用户。1.2.0 起，生命周期由系统以 root 启动一个受限容器读取进程；随后立即降权运行管理服务。日常管理通过飞牛桌面完成。
+管理服务使用普通包用户。1.2.0 起，生命周期由系统以 root 运行一个不接触 Docker 的监督进程，由它按需启动和重建受限容器读取进程；管理服务本身立即降权并由监督进程转发停止信号。日常管理通过飞牛桌面完成。
 
 ---
 
@@ -163,7 +163,7 @@
 | 温度 | `/sys/class/hwmon/*/temp*_input` |
 | 容器（可选） | `/var/run/docker.sock`，只调 `GET /containers/json` |
 
-`config/privilege` 声明的是 `run-as: root`，但**管理服务的进程身份是专用包用户**：`cmd/main` 在 root 下启动 `cmd/docker_launch.py`，它在 exec 服务之前用 `setgroups([])/setgid()/setuid()` 永久降权；root 只留在生命周期脚本（要写 `/var/apps`）和只读 `docker.sock` 的辅助进程里。所有读取都是只读的；读不到的段会标注状态而不是静默给 0。**采样**的每段状态是 `ok` / `stale`（本次失败、沿用上一份旧值）/ `missing`（来源不存在）/ `denied`（权限不足）/ `error`（读到了但解析失败）/ `disabled`（被配置关掉，比如容器）；**能力矩阵**里每段还有 `partial`（部分可读，比如只有一部分温度传感器读得到）。
+`config/privilege` 声明的是 `run-as: root`，但**管理服务的进程身份是专用包用户**：`cmd/main` 在 root 下启动 `cmd/docker_launch.py`，它保留一个不接触 Docker、只管理读取子进程和监督降权服务的 root 监督进程；服务子进程在 exec 之前用 `setgroups([])/setgid()/setuid()` 永久降权。root 只留在生命周期脚本（要写 `/var/apps`）、监督进程和只读 `docker.sock` 的读取进程里。所有读取都是只读的；读不到的段会标注状态而不是静默给 0。**采样**的每段状态是 `ok` / `stale`（本次失败、沿用上一份旧值）/ `missing`（来源不存在）/ `denied`（权限不足）/ `error`（读到了但解析失败）/ `disabled`（被配置关掉，比如容器）；**能力矩阵**里每段还有 `partial`（部分可读，比如只有一部分温度传感器读得到）。
 
 ## 开发板侧的接口
 
@@ -224,7 +224,7 @@ Apache License 2.0（继承自原始项目 `T-Display-S3-fnos-monitor`），全�
 
 服务设置中打开「采集容器状态」后，会读取运行和停止的容器。Docker 查询每 5 秒刷新一次，模块时间戳保留真实读取时间；读取失败只保留最后一次有效快照，并标为陈旧。关闭、权限不足、来源缺失和读取失败不会再显示成健康的空列表。
 
-Docker Socket 本身拥有完整 Docker 控制权限，因此不会把管理服务加入 docker 组。辅助进程位于系统 root 所有且包用户不可写的 `cmd/docker_launch.py`，使用系统 `/usr/bin/python3 -I` 运行，只接受继承 socketpair 上的单字节读取指令。它调用固定的 `GET /containers/json?all=1`，并仅对该清单中验证过的完整 64 位十六进制 ID 查询固定 inspect 与单次 stats GET，提取重启次数、CPU 与内存。资源指标分批刷新并保留采集时间；停止、缺失或读取失败不会用零值冒充测量。它没有网络监听端口，不接受任意路径、方法或命令，也不转发 Docker 的环境变量、挂载或网络详情。
+Docker Socket 本身拥有完整 Docker 控制权限，因此不会把管理服务加入 docker 组。读取进程位于系统 root 所有且包用户不可写的 `cmd/docker_launch.py`，使用系统 `/usr/bin/python3 -I` 运行，由不受降权服务控制的监督进程按需启动；它只接受继承 socketpair 上的单字节读取指令，每次重新建立连接时旧读取进程被回收。它调用固定的 `GET /containers/json?all=1`，并仅对该清单中验证过的完整 64 位十六进制 ID 查询固定 inspect 与单次 stats GET，提取重启次数、CPU 与内存。资源指标分批刷新并保留采集时间；停止、缺失或读取失败不会用零值冒充测量。它没有网络监听端口，不接受任意路径、方法或命令，也不转发 Docker 的环境变量、挂载或网络详情。
 
 SMART 使用包用户可访问的本机 `smartctl -j -H -n standby,3`，跳过休眠盘；每次最多轮到一块物理磁盘，单次超时 0.4 秒。每块设备默认间隔 60 秒，可通过部署环境 `FNAS_SMART_INTERVAL` 调整。不会为读取 SMART 扩大管理进程权限。磁盘 I/O 延迟来自 `/proc/diskstats` 差分，容器及温度历史字段均为协议附加信息。
 
@@ -232,7 +232,7 @@ SMART 使用包用户可访问的本机 `smartctl -j -H -n standby,3`，跳过�
 
 1.2.6 将快照所有权、编码和请求元数据集中到 `telemetry_snapshot.py`。采样发布时复制并编码一次，健康摘要不再复制设备清单，多个 HTTP 读取者复用同代正文。采样间隔改用单调时钟，停止期间晚返回的采样不能再次发布。单读者成本略增、多读者收益明显，详细对比与内存验证见 [性能记录](../../docs/fpk-performance-2026-10-12.md)。
 
-辅助进程读取有时间和字节上限；服务退出后连接关闭，辅助进程随之退出。配置、日志、PID、证书和可写 target 代码均由普通包用户访问。系统 Python 或 root 代码信任检查不通过时启动失败；不会把管理服务改为 root 运行。
+读取进程有时间和字节上限；单次超时、异常退出或超字节预算只使当前读取进程或连接失效，下一次请求会由监督进程创建新读取进程，不需要重启整个应用。服务退出或监督进程死亡时读取进程随之退出；服务退出收据仍记录监督进程的 PID，供生命周期脚本核验。配置、日志、PID、证书和可写 target 代码均由普通包用户访问。系统 Python 或 root 代码信任检查不通过时启动失败；不会把管理服务改为 root 运行。
 
 升级保留现有配置、配对设备和 TLS 证书，容器开关也保留原值；安装后仍需在服务设置中显式启用容器采集。
 
