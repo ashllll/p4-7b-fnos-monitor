@@ -4,12 +4,15 @@
 No Docker socket or real privilege change: the server child runs an in-process
 request loop while the supervisor/readers use real fork, socketpair and SCM_RIGHTS.
 """
+import array
 import importlib.util
 import json
 import os
+import random
 import select
 import signal
 import socket
+import struct
 import sys
 import tempfile
 import time
@@ -86,6 +89,196 @@ def server_loop(cmd_fd, reply_fd):
             except BaseException as exc:
                 reply = {'ok': False, 'type': type(exc).__name__, 'error': str(exc)}
             os.write(reply_fd, (json.dumps(reply) + '\n').encode())
+
+
+def receive_reader(control, timeout=10):
+    control.settimeout(timeout)
+    data, ancillary, _, _ = control.recvmsg(1, socket.CMSG_SPACE(array.array('i').itemsize))
+    fds = []
+    for level, kind, raw in ancillary:
+        if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+            received = array.array('i')
+            received.frombytes(raw[:len(raw) - len(raw) % received.itemsize])
+            fds.extend(received)
+    if data != b'N' or len(fds) != 1:
+        for fd in fds:
+            os.close(fd)
+        raise AssertionError('unexpected reader handoff: %r %r' % (data, fds))
+    return socket.socket(fileno=fds[0])
+
+
+def receive_exact(sock, count, timeout=5):
+    chunks = b''
+    deadline = time.monotonic() + timeout
+    while len(chunks) < count:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError('reader reply timed out')
+        sock.settimeout(remaining)
+        chunk = sock.recv(count - len(chunks))
+        if not chunk:
+            raise AssertionError('reader closed')
+        chunks += chunk
+    return chunks
+
+
+def read_frame(sock, command):
+    sock.sendall(command)
+    size = struct.unpack('!I', receive_exact(sock, 4))[0]
+    return json.loads(receive_exact(sock, size))
+
+
+class ReaderSupervisor:
+    def __init__(self, directory, interval):
+        self.spawn_log = os.path.join(directory, 'spawns-%d.log' % id(self))
+        self.control, self.server_control = socket.socketpair()
+        self.stop_r, self.stop_w = os.pipe()
+        control, server_control = self.control, self.server_control
+        stop_r, stop_w = self.stop_r, self.stop_w
+        self.pid = os.fork()
+        if self.pid == 0:
+            try:
+                server_control.close()
+                os.close(stop_w)
+                launch.READER_REBUILD_INTERVAL = interval
+                launch.snapshot = lambda limit=None, metrics=False: {
+                    'rows': [{'n': 'alpha', 'up': True, 's': 'Up'}], 'total': 1, 'ts': 123}
+                launch.mpt_temperatures = lambda: {
+                    'rows': [{'n': 'mpt', 'dev': 'mpt', 'dn': 'HBA', 'ch': 'IOC', 'c': 42.0}],
+                    'errors': [], 'ts': 123}
+                real_spawn = launch._spawn_reader
+
+                def recording_spawn(*args, **kwargs):
+                    conn, child = real_spawn(*args, **kwargs)
+                    with open(self.spawn_log, 'a', encoding='utf-8') as stream:
+                        stream.write('%.6f %d\n' % (time.monotonic(), child))
+                    return conn, child
+
+                launch._spawn_reader = recording_spawn
+                server_pid = os.fork()
+                if server_pid == 0:
+                    try:
+                        while os.read(stop_r, 64):
+                            pass
+                    finally:
+                        os._exit(0)
+                os.close(stop_r)
+                launch._supervise(server_pid, control, None, os.getpid())
+                os._exit(0)
+            except BaseException:
+                os._exit(2)
+        os.close(stop_r)
+        control.close()
+
+    def request_reader(self):
+        self.server_control.sendall(b'N')
+        return receive_reader(self.server_control)
+
+    def spawn_records(self):
+        if not os.path.exists(self.spawn_log):
+            return []
+        with open(self.spawn_log, encoding='utf-8') as stream:
+            return [tuple(float(v) if i == 0 else int(v) for i, v in enumerate(line.split()))
+                    for line in stream if line.strip()]
+
+    def spawns(self):
+        return [at for at, _ in self.spawn_records()]
+
+    def close(self):
+        try:
+            os.close(self.stop_w)
+        except OSError:
+            pass
+        self.server_control.close()
+        deadline = time.monotonic() + 4
+        status = None
+        while time.monotonic() < deadline:
+            found, status = os.waitpid(self.pid, os.WNOHANG)
+            if found:
+                break
+            time.sleep(0.02)
+        else:
+            try:
+                os.kill(self.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            _, status = os.waitpid(self.pid, 0)
+        if status is not None and os.WIFEXITED(status):
+            if os.WEXITSTATUS(status) != 0:
+                raise AssertionError('supervisor exited with %d' % os.WEXITSTATUS(status))
+
+
+class DockerReaderRateLimitTests(unittest.TestCase):
+    def test_repeated_n_within_cooldown_reuses_reader_without_forks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rng = random.Random(37)
+            bursts = [rng.randint(3, 12) for _ in range(3)]
+            supervisor = ReaderSupervisor(directory, 30.0)
+            try:
+                reader = supervisor.request_reader()
+                self.assertEqual(len(supervisor.spawns()), 1)
+                self.assertEqual(read_frame(reader, b'R')['rows'][0]['n'], 'alpha')
+                self.assertEqual(read_frame(reader, b'T')['rows'][0]['c'], 42.0)
+                extra = []
+                for burst in bursts:
+                    for _ in range(burst):
+                        extra.append(supervisor.request_reader())
+                    self.assertEqual(len(supervisor.spawns()), 1)
+                self.assertEqual(read_frame(extra[-1], b'R')['rows'][0]['n'], 'alpha')
+                self.assertEqual(read_frame(extra[-1], b'T')['rows'][0]['c'], 42.0)
+                reader.close()
+                for sock in extra:
+                    sock.close()
+                # Closing client copies cannot drop the supervisor's reader or open a fork path.
+                again = supervisor.request_reader()
+                self.assertEqual(len(supervisor.spawns()), 1)
+                self.assertEqual(read_frame(again, b'R')['rows'][0]['n'], 'alpha')
+                again.close()
+            finally:
+                supervisor.close()
+
+    def test_cooldown_expiry_and_dead_reader_still_rebuild_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            interval = 0.5
+            supervisor = ReaderSupervisor(directory, interval)
+            try:
+                first = supervisor.request_reader()
+                self.assertEqual(read_frame(first, b'R')['rows'][0]['n'], 'alpha')
+                first.close()
+                for _ in range(random.Random(11).randint(3, 8)):
+                    sock = supervisor.request_reader()
+                    sock.close()
+                self.assertEqual(len(supervisor.spawns()), 1)
+                time.sleep(interval + 0.1)
+                second = supervisor.request_reader()
+                spawns = supervisor.spawns()
+                self.assertEqual(len(spawns), 2)
+                self.assertGreaterEqual(spawns[1] - spawns[0], interval * 0.8)
+                self.assertEqual(read_frame(second, b'R')['rows'][0]['n'], 'alpha')
+                self.assertEqual(read_frame(second, b'T')['rows'][0]['c'], 42.0)
+                # A dead reader inside the cooldown waits out the window; bursts cannot fork faster.
+                second_pid = supervisor.spawn_records()[-1][1]
+                second.sendall(b'X')
+                second.close()
+                deadline = time.monotonic() + 1
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(second_pid, 0)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(0.02)
+                third = supervisor.request_reader()
+                spawns = supervisor.spawns()
+                self.assertEqual(len(spawns), 3)
+                self.assertGreaterEqual(spawns[2] - spawns[1], interval * 0.8)
+                for _ in range(random.Random(23).randint(3, 8)):
+                    sock = supervisor.request_reader()
+                    sock.close()
+                self.assertEqual(len(supervisor.spawns()), 3)
+                self.assertEqual(read_frame(third, b'R')['rows'][0]['n'], 'alpha')
+                third.close()
+            finally:
+                supervisor.close()
 
 
 class DockerRecoveryTests(unittest.TestCase):

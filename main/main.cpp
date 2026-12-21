@@ -110,7 +110,7 @@ static const char *reset_reason_name(esp_reset_reason_t r)
 }
 
 #if CONFIG_FNOS_SOAK_DIAG
-/* ── 稳定性诊断心跳（生产默认开启；也给 tools/audit125/soak72.py 只读采集）────
+/* ── 稳定性诊断心跳（默认关闭，显式开启；也给 tools/audit125/soak72.py 只读采集）
    故意跑在 **LVGL 事件循环**里：这个 lv_timer 由适配器的 LVGL 任务调用，所以
    "有没有心跳"直接等于"LVGL 任务还活着"，两次心跳的间隔就是验收表里那条 ≤15 秒。
    它**不测帧耗时、不测触摸延迟**——那两件事要另做屏幕/触摸验收，心跳再稳也不能

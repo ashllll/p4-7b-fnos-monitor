@@ -27,6 +27,8 @@ MAX_RESPONSE = 4 * 1024 * 1024
 MAX_FRAME = 256 * 1024
 DOCKER_SOCKET = '/var/run/docker.sock'
 DOCKER_REQUEST = b'GET /containers/json?all=1 HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n'
+# Bound root reader forks triggered by the unprivileged service's N requests.
+READER_REBUILD_INTERVAL = 1.0
 
 
 # BEGIN GENERATED DOCKER METRICS
@@ -317,11 +319,13 @@ def _exit_code(status):
 
 def _supervise(server_pid, control, limit, supervisor_pid):
     reader_pid = None
+    reader_conn = None
+    last_spawn = None
     readers = set()
     control_open = True
 
     def reap_readers():
-        nonlocal reader_pid
+        nonlocal reader_pid, reader_conn
         for pid in list(readers):
             try:
                 done, _ = os.waitpid(pid, os.WNOHANG)
@@ -331,6 +335,12 @@ def _supervise(server_pid, control, limit, supervisor_pid):
                 readers.discard(pid)
                 if pid == reader_pid:
                     reader_pid = None
+                    if reader_conn is not None:
+                        try:
+                            reader_conn.close()
+                        except OSError:
+                            pass
+                        reader_conn = None
 
     def stop_readers():
         for pid in list(readers):
@@ -386,36 +396,66 @@ def _supervise(server_pid, control, limit, supervisor_pid):
                     pass
                 continue
             reap_readers()
-            if reader_pid is not None:
+            now = time.monotonic()
+            if (reader_pid is not None and reader_conn is not None
+                    and last_spawn is not None
+                    and now - last_spawn < READER_REBUILD_INTERVAL):
+                # Cooldown: reuse the healthy reader instead of killing/forking.
+                conn = reader_conn
+            else:
+                if last_spawn is not None:
+                    delay = last_spawn + READER_REBUILD_INTERVAL - now
+                    if delay > 0:
+                        time.sleep(delay)
+                        reap_readers()
+                        try:
+                            found, status = os.waitpid(server_pid, os.WNOHANG)
+                        except ChildProcessError:
+                            return 1
+                        if found:
+                            return _exit_code(status)
+                if reader_pid is not None:
+                    try:
+                        os.kill(reader_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                if reader_conn is not None:
+                    try:
+                        reader_conn.close()
+                    except OSError:
+                        pass
+                    reader_conn = None
                 try:
-                    os.kill(reader_pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            try:
-                conn, pid = _spawn_reader(control, limit, supervisor_pid)
-            except OSError:
-                try:
-                    control.sendall(b'E')
+                    conn, pid = _spawn_reader(control, limit, supervisor_pid)
                 except OSError:
-                    control_open = False
-                continue
-            readers.add(pid)
-            reader_pid = pid
+                    try:
+                        control.sendall(b'E')
+                    except OSError:
+                        control_open = False
+                    continue
+                readers.add(pid)
+                reader_pid = pid
+                reader_conn = conn
+                last_spawn = time.monotonic()
             try:
                 control.sendmsg([b'N'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
                                            array.array('i', [conn.fileno()]))])
             except OSError:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                if reader_pid is not None:
+                    try:
+                        os.kill(reader_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                 control_open = False
-            finally:
-                conn.close()
     finally:
         for signum, handler in previous.items():
             signal.signal(signum, handler)
         stop_readers()
+        if reader_conn is not None:
+            try:
+                reader_conn.close()
+            except OSError:
+                pass
         try:
             control.close()
         except OSError:

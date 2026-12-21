@@ -32,10 +32,10 @@
 <summary>核对 FPK 版本与下载完整性</summary>
 
 <!-- fpk-metadata:start -->
-仓库当前安装包版本 **1.2.11**，大小 **111228 字节**，SHA-256：
+仓库当前安装包版本 **1.2.11**，大小 **111608 字节**，SHA-256：
 
 ```text
-d701cf29610967947fcc950afde55d23199f0962ac191d595fe95cfc281cc4fc
+ae35f72c6946a24b0c48191f557c0c7d3a5e83e185ddd3b48b7ec2c6a7c3124d
 ```
 <!-- fpk-metadata:end -->
 
