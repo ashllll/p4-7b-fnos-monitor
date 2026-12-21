@@ -64,8 +64,8 @@ ROOTS = {
 
 # 这些函数是通过函数指针被调用的，静态图看不到调用者，单独算它们的子树深度，
 # 作为对应入口的 indirect 项的上限参考。
-# diag_timer_cb 只在 CONFIG_FNOS_SOAK_DIAG=y 的构建里存在（现默认开启，跑在 LVGL
-# 任务里）；关掉后它不在 ELF 里，worst() 会直接跳过，不影响结论。
+# diag_timer_cb 只在 CONFIG_FNOS_SOAK_DIAG=y 的构建里存在（72h 长测心跳，跑在 LVGL
+# 任务里）；默认构建里它不在 ELF 里，worst() 会直接跳过，不影响结论。
 CALLBACK_TARGETS = ["ui_tick", "pair_btn_cb", "pair_pad_cb", "pair_ok_cb",
                     "pair_cancel_cb", "pair_forget_cb", "diagnostics_cb",
                     "temp_toggle_cb", "wifi_result_cb", "wifi_connect_cb",

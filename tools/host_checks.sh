@@ -25,6 +25,7 @@ fnos_host_checks() {
   "$@" "报告入口错误传播与未完成状态（纯桩）" python3 -W error::ResourceWarning tools/test_report_entry.py
   "$@" "空原因集合与缺预览配置负控" python3 tools/test_host_gate_failures.py
   "$@" "发布配置恢复与工具失败边界（无设备）" python3 -W error::ResourceWarning tools/test_gate_failures.py
+  "$@" "生产默认关闭稳定性诊断心跳、显式启用路径可用（无设备）" python3 tools/test_soak_diag_config.py
   "$@" "Manifest 包身份与字段形状负控" python3 -W error::ResourceWarning tools/test_manifest_failures.py
   "$@" "PID 写失败与卸载收尾（无 NAS）" python3 nas/fpk/test_lifecycle_failures.py
   "$@" "启动权限、证书与备份保留（无 NAS）" python3 nas/fpk/startup_permission_check.py
