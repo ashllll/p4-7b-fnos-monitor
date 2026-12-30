@@ -1,6 +1,6 @@
 # 02 · 版面几何审查（设计稿 / 源码 / 运行帧）
 
-> 审查对象：commit `835de2c`，worktree `/Users/llll/code/esp/p4-7b-fnos-monitor-835de2c`。
+> 审查对象：commit `835de2c`，worktree `<REPO_ROOT>-835de2c`。
 > 运行帧：`tools/preview/out/ui-review-r2-1024/`（1024×600，112+3 帧）。
 > 只读审查：未改源码、未重编译；用已构建的 `tools/preview/build/preview` 重跑运行帧并用 bands 探针取几何。
 > 判定：**P0 × 2 / P1 × 6 / P2 × 7 / P3 × 2**。
@@ -370,7 +370,7 @@ Lead 复核给出的“三行 165 / 137 / 122”中：
 **复现命令**（只读，不重编译；worktree 内已构建二进制）：
 
 ```bash
-cd /Users/llll/code/esp/p4-7b-fnos-monitor-835de2c
+cd <REPO_ROOT>-835de2c
 # 全帧 bands + barmap
 PREVIEW_BANDS_AT=-p PREVIEW_BARMAP=/tmp/barmap-all.txt ./tools/preview/build/preview > /tmp/bands-all.log 2>&1
 # 单状态细查

@@ -1,6 +1,6 @@
 # 03 · 交互 / 动效 / 状态 / 可访问性审查（835de2c，1024×600）
 
-审查对象：worktree `/Users/llll/code/esp/p4-7b-fnos-monitor-835de2c`（commit `835de2c`）。
+审查对象：worktree `<REPO_ROOT>-835de2c`（commit `835de2c`）。
 新帧：`tools/preview/out/ui-review-r2-1024/`（112 张 + `refresh-work/` 3 张）。
 日志：`docs/ui-review-2026-10-17-r2/preview-run.log`。
 设计依据：`docs/ui-design-language-2026-10-15.md`、`docs/ui-motion-cadence-2026-10-15.md`、`docs/adr/0002-continuous-telemetry-motion.md`。

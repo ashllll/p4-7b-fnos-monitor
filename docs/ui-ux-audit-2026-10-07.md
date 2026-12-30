@@ -6,7 +6,7 @@
 
 ## 基线与覆盖
 
-- 开发目录：`/Users/llll/code/esp/p4-7b-fnos-monitor`；HEAD `1b8a23920bce1411e31a0d4b9010f4f259b67ec3`，审核包含当前未提交的 ui_kit 迁移。
+- 开发目录：`<REPO_ROOT>`；HEAD `1b8a23920bce1411e31a0d4b9010f4f259b67ec3`，审核包含当前未提交的 ui_kit 迁移。
 - `fnos_ui.c` SHA256：`5f4e1c8a7d7b26e56d6d138109bd45611d7a20fa533cb6df7532e2b4d5ab1a05`。
 - 覆盖：总览、存储、网络、系统、温度；侧栏、顶栏、底栏；配对、采集诊断、Wi-Fi 配置；共享布局和阈值样式。
 - 审核期间检测到并行修改，随后把相关 UI 源码冻结到 `/tmp/fnos-ui-audit-1007-frozen`，重新编译、生成 57 个状态预览并复验新增交互探针。以下行号指该冻结基线，后续编辑可能移动行号。

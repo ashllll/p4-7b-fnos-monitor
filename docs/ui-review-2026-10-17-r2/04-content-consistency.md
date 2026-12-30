@@ -1,6 +1,6 @@
 # 04 · 文案 / 单位 / 本地化 / 设计系统一致性复核（835de2c，r2）
 
-- 复核对象：`835de2c`（`feat(ui): unify instrument layout and optimize stable refresh`），源码 worktree `/Users/llll/code/esp/p4-7b-fnos-monitor-835de2c`。
+- 复核对象：`835de2c`（`feat(ui): unify instrument layout and optimize stable refresh`），源码 worktree `<REPO_ROOT>-835de2c`。
 - 新帧：`tools/preview/out/ui-review-r2-1024/`，112 张状态帧 + `refresh-work/` 3 张刷新回归帧 = 115 张，1024×600；`docs/ui-review-2026-10-17-r2/preview-run.log`。
 - 设计合同：`docs/ui-design-language-2026-10-15.md`（字号/间距/单位角色）、`docs/ui-cuktech-2026-10-14.md`（数据可信度、颜色之外保留事实文字、卡内保留来源名称）、`docs/ui-instrument-2026-10-14.md`（仅 1024×600 横屏）。
 - 方法：逐帧读图 + 源码定位；未改源码、未构建、未烧录。上一轮 r1 报告未作为依据，全部在 835de2c 上重新确认。

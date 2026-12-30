@@ -1,8 +1,8 @@
 # UI 视觉审查 r2（1024×600）— ESP32-P4 7B NAS 监控屏
 
-- **审查对象**：`/Users/llll/code/esp/p4-7b-fnos-monitor-835de2c`（worktree，不是主树）
+- **审查对象**：`<REPO_ROOT>-835de2c`（worktree，不是主树）
 - **Commit**：`835de2c feat(ui): unify instrument layout and optimize stable refresh`
-- **帧**：`/Users/llll/code/esp/p4-7b-fnos-monitor/tools/preview/out/ui-review-r2-1024`，112 张状态帧 + `refresh-work/` 3 张 = 115 张，全部 1024×600（RGB PNG）
+- **帧**：`<REPO_ROOT>/tools/preview/out/ui-review-r2-1024`，112 张状态帧 + `refresh-work/` 3 张 = 115 张，全部 1024×600（RGB PNG）
 - **范围**：只审 1024×600。800/1280 已由用户退出验收，不在本报告内。
 - **时间**：2026-10-17 23:21（Asia/Shanghai）
 - **方法**：逐帧目视 + Pillow 取像素/裁切放大；源码只读检索（未构建、未改源码、未 checkout/stash）。设计文档（`docs/ui-design-language-2026-10-15.md`、`docs/ui-cuktech-2026-10-14.md`、`docs/ui-cuktech-ultra-2026-10-14.md`）只作"声称"对照，不作为事实依据。

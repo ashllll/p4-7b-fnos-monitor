@@ -1,6 +1,6 @@
 # v3 现状盘点（UniFi 令牌版）—— KK_UI_UMG 重构输入
 
-> 只读盘点自 `/Users/llll/code/esp/p4-7b-fnos-monitor`，坐标与颜色均逐字抄自源码。
+> 只读盘点自 `<REPO_ROOT>`，坐标与颜色均逐字抄自源码。
 > 行数校正：`fnos_view.c` 实际 **1034 行**（盘点任务里写的 1070 不符）；`fnos_ui.c` 341 行相符。
 > 其余：`fnos_data.c` 568 / `fnos_data.h` 76 / `fnos_ui.h` 112 / `fnos_fonts.h` 14 / `fnos_view.h` 17 / `fnos_net.c` 212 / `main/main.cpp` 147。
 

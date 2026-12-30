@@ -1,6 +1,6 @@
 # KKUI 监控界面重构 v7
 
-日期：2026-10-05。开发工程：`/Users/llll/code/esp/p4-7b-fnos-monitor`。
+日期：2026-10-05。开发工程：`<REPO_ROOT>`。
 
 ## 页面与设计
 
@@ -40,7 +40,7 @@ bash tools/preview/run.sh
 ## 工作区边界
 
 原有未提交的 `kk_ui/kk_theme.h`、`kk_widgets.c/h` 与 `docs/ui-unifi-v6.md` 保留。没有提交、推送或发布。
-开发目录当前为已有 Git 仓库的 detached HEAD；独立发布候选 `/Users/llll/code/esp/p4-7b-fnos-monitor-release` 尚不存在，未建立发布映射。后续发布需另行验证目录与 remote。
+开发目录当前为已有 Git 仓库的 detached HEAD；独立发布候选 `<REPO_ROOT>-release` 尚不存在，未建立发布映射。后续发布需另行验证目录与 remote。
 
 ## 本轮结果
 
