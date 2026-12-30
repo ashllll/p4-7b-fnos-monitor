@@ -90,7 +90,7 @@ KPI 卡     标签 y+14 / 值 y+36 / 副行 y+96（网络页 112）/ 进度条 y
 3. `node tools/preview/scroll_gap.js tools/preview/out` → 必须 0 不合格。
 4. 读 `tools/preview/out/*.ppm`（或 PNG）目视四页。
 5. `./idf.sh build` → `./idf.sh -p /dev/tty.usbmodem* -b 460800 flash` → 串口冒烟。
-6. 实机拍照复核（`/Users/llll/.local/bin/capture-board`）。**预览绿不等于交付**：
+6. 实机拍照复核（`<USER_HOME>/.local/bin/capture-board`）。**预览绿不等于交付**：
    桩件必须与设备一致，单张照片也不足以证明无闪烁与数据新鲜度。
 
 ## 七、换设计而不换几何：配色与版面的可切换边界（2026-10-06）

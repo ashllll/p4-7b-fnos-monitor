@@ -86,7 +86,7 @@
 | `components/fnos_monitor/ui_kit/uk.h` | `1a815eef2f6ae9c5cb9c59da466a202d5ee91f4e400ff53b1b809f2435f4edac` | 12 行 |
 | `components/fnos_monitor/fnos_ui.h` | — | 8 行 |
 
-（差异基线 = `/Users/llll/code/esp/p4-7b-fnos-monitor-release`，HEAD `ce67298`「完善自适应 NAS 界面并发布配套插件 1.2.4」。开发仓工作树长期脏，`git diff` 不能当本轮 diff。）
+（差异基线 = `<REPO_ROOT>-release`，HEAD `ce67298`「完善自适应 NAS 界面并发布配套插件 1.2.4」。开发仓工作树长期脏，`git diff` 不能当本轮 diff。）
 
 ## 6. 已知项与边界
 
@@ -104,11 +104,11 @@
 
 ```bash
 # L1：主机预览（84 张）+ 四条审计 + 对比度
-bash tools/preview/run.sh /Users/llll/code/esp/p4-7b-fnos-monitor/tools/preview/out/iter3-c
+bash tools/preview/run.sh <REPO_ROOT>/tools/preview/out/iter3-c
 # L1：几何探针（六页纵向预算）
 cd tools/preview && PREVIEW_BANDS_AT=02-live- ./build/preview /tmp/bandsprobe
 # L2：构建 + 栈深
-export IDF_PATH="/Users/llll/.platformio/packages/framework-espidf@3.50503.0"
+export IDF_PATH="<USER_HOME>/.platformio/packages/framework-espidf@3.50503.0"
 export ESP_IDF_VERSION=5.5
 export FNOS_IDF_PYTHON="$HOME/.espressif/python_env/idf5.5_py3.9_env/bin/python"
 ./idf.sh build

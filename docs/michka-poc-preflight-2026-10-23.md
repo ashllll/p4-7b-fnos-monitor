@@ -4,7 +4,7 @@
 
 ## 固定来源与本地证据
 
-上游固定为 [`v1.6.0`](https://github.com/michaeldallariva/michka/tree/4d4321983d67e19cf7ca2cf4155217aa8d984e6e)，提交 `4d4321983d67e19cf7ca2cf4155217aa8d984e6e`。研究源码位于 `/Users/llll/Documents/deepseek-harness/default-workspace/michka-ui/src`；其当前 HEAD 为 `3213285d6c22e786c0d4349ee3c0813cc98ab16d`，因此后续复现应使用固定归档，不能把当前 HEAD 当作发行 tag。
+上游固定为 [`v1.6.0`](https://github.com/michaeldallariva/michka/tree/4d4321983d67e19cf7ca2cf4155217aa8d984e6e)，提交 `4d4321983d67e19cf7ca2cf4155217aa8d984e6e`。研究源码位于 `<USER_HOME>/Documents/deepseek-harness/default-workspace/michka-ui/src`；其当前 HEAD 为 `3213285d6c22e786c0d4349ee3c0813cc98ab16d`，因此后续复现应使用固定归档，不能把当前 HEAD 当作发行 tag。
 
 本地证据 E1：开发目录下 `.local-artifacts/todo-20261023/michka-preflight/manifest.json`，记录时间 `2026-10-23T17:34:55+08:00`、开发 HEAD `b64be2158e2076571305353a71d8a2560030dce7`。本次重新计算三个归档文件的大小和 SHA-256，均与 E1 一致；manifest 自身 SHA-256 为 `ba3d5e3404d54bfe41e2a944b69606b58502be8480f91b05f2d365d3a341afa2`。
 

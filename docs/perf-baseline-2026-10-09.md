@@ -33,7 +33,7 @@
 复现（macOS，板子在 `/dev/cu.usbmodem5CF71088571`）：
 
 ```
-export FNOS_IDF_ENV=/Users/llll/code/esp/use-esp-idf-5.5.3.sh
+export FNOS_IDF_ENV=<USER_HOME>/code/esp/use-esp-idf-5.5.3.sh
 python3 tools/perf_bench.py --port /dev/cu.usbmodem5CF71088571 --label base \
   --cases tap:3:3,swipe:3:0:3,idle:3:5 --repeat 20 --warmup 1 --boot 25 \
   --out /tmp/fnos-perf/base.csv

@@ -128,7 +128,7 @@ LVGL 9.5 原生         flex、grid、chart、bar、arc、buttonmatrix、anim
 | L2 构建+栈深 | `./idf.sh build` / `tools/stack_check.py` | `fnos_monitor.bin 0x1b1d90`（81% free）；lvgl_worker 6832/12288、poll_task 2480/6144、pair_task 3072/7168 |
 | L3 实机 | 烧录后串口 45s + 手机拍屏 | `boot complete`、`poll ok=30 fail=0`、堆 `internal=207KB psram=27141KB` 稳定、**0 条崩溃/复位标记**；照片 `docs/evidence/2026-10-07-temp-page-lvgl-native.png` 可见 24 路 3 列 × 8 行、设备名不缩写、阈值色正确 |
 
-**复现命令**：`tools/preview/build/preview <dir>` → `python3 tools/preview/ppm2png.py <dir>`；`source /Users/llll/code/esp/use-esp-idf-5.5.3.sh && python3 tools/stack_check.py`；`./idf.sh build`；`./idf.sh -p /dev/cu.usbmodem5CF71088571 flash`。
+**复现命令**：`tools/preview/build/preview <dir>` → `python3 tools/preview/ppm2png.py <dir>`；`source <USER_HOME>/code/esp/use-esp-idf-5.5.3.sh && python3 tools/stack_check.py`；`./idf.sh build`；`./idf.sh -p /dev/cu.usbmodem5CF71088571 flash`。
 
 **未完成**：p0 总览 / p1 存储 / p2 网络 / p3 系统 / 诊断 / 配对 / Wi-Fi 六处仍走 kk_ui；外壳（rail/head/foot）与动画（`uk_page_load`、`uk_anim_*` 已备但未接入）；`kk_ui/` 待全部迁完后删除。
 

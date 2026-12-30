@@ -117,16 +117,16 @@ set_txt(s_ui.overview_note, "%s %.0f°C · %s", old_temp ? "温度旧值" : "最
 | tools/preview/preview.c | `eab8dbf1ed9310ebbdca5591c24671e1a764a430da37f52f6ed66af1bfe05568` | 3476 行 |
 | tools/page_shot.py | `09cf7150e6c2145617b6a7a0a97e2de9698a95d69224890741e1ec73c1fea512` | `--temp` |
 
-相对发布克隆 `/Users/llll/code/esp/p4-7b-fnos-monitor-release`（HEAD `ce67298` = 1.2.4）累计差异行数：
+相对发布克隆 `<REPO_ROOT>-release`（HEAD `ce67298` = 1.2.4）累计差异行数：
 fnos_ui.c 897、uk.c 140、uk.h 12、fnos_ui.h 11、fnos_wifi_cli.c 21、tools/preview/preview.c 123、tools/page_shot.py 14。
 
 ## 复现命令
 
 ```bash
 # 主机回归（84 张 + 9 条 checks + 三条审计面）
-bash tools/preview/run.sh /Users/llll/code/esp/p4-7b-fnos-monitor/tools/preview/out/iter4-e
+bash tools/preview/run.sh <REPO_ROOT>/tools/preview/out/iter4-e
 # 构建 / 栈深 / 烧录
-export IDF_PATH="/Users/llll/.platformio/packages/framework-espidf@3.50503.0"; export ESP_IDF_VERSION=5.5
+export IDF_PATH="<USER_HOME>/.platformio/packages/framework-espidf@3.50503.0"; export ESP_IDF_VERSION=5.5
 export FNOS_IDF_PYTHON="$HOME/.espressif/python_env/idf5.5_py3.9_env/bin/python"; ./idf.sh build
 python3 tools/stack_check.py --elf build/fnos_monitor.elf \
   --objdump "$HOME/.platformio/packages/toolchain-riscv32-esp/bin/riscv32-esp-elf-objdump"
