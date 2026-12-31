@@ -281,7 +281,7 @@ def _die_with_parent(parent_pid):
     if sys.platform.startswith('linux'):
         try:
             ctypes.CDLL(None).prctl(1, int(signal.SIGKILL), 0, 0, 0)
-        except Exception:
+        except (OSError, AttributeError):
             pass
     if os.getppid() != parent_pid:
         os._exit(0)

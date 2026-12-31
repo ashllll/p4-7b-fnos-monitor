@@ -5,7 +5,7 @@
 | 项目 | 结论 | 证据 / 说明 |
 | --- | --- | --- |
 | 烧录 | 通过 | `./idf.sh flash`，写 7182736 bytes，Hash of data verified。 |
-| 冷启动 | 通过 | POWERON 启动，Wi-Fi 获取 192.168.20.150，`ui created (pages=6)`；50 秒内无 panic、Stack protection、assert 或复位环。 |
+| 冷启动 | 通过 | POWERON 启动，Wi-Fi 获取 192.0.2.150，`ui created (pages=6)`；50 秒内无 panic、Stack protection、assert 或复位环。 |
 | 物理屏静态页面 | 通过 | 01:16–01:20 拍摄六页：首页、存储、网络、系统、温度、告警；文字可读，数据与同版本固件快照一致。 |
 | 触摸 | 未执行 | 无人在板前，未拍摄到触摸动作。 |
 | 滑动 / 翻页手势 | 未执行 | 串口 `page` 只证明页面控制器，不证明触摸。 |
