@@ -313,13 +313,13 @@ for use_tls in (True, False):
             # 去掉空白后只认 "ok":true。
             if b'"ok":true' in buf.replace(b" ", b"").replace(b"\n", b""):
                 sys.exit(0)
-    except Exception:
-        pass
+    except Exception as exc:
+        sys.stderr.write(f"health probe failed: {exc}\n")
     finally:
         try:
             raw.close()
-        except Exception:
-            pass
+        except OSError as exc:
+            sys.stderr.write(f"health probe socket close failed: {exc}\n")
 sys.exit(1)
 PYEOF
 }
