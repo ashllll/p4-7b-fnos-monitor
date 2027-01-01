@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- 版本标签触发固件构建后，CI 将完整烧录包和调试附件上传到草稿，由 NAS 校验后发布。重复运行时保留已有草稿和已发布版本。
+
 ### Fixed
 
 - 恢复 `CONFIG_FNOS_SOAK_DIAG` 生产默认关闭：Kconfig 默认改回 `n`，`sdkconfig.defaults` 设为 `n`，保留显式启用路径并同步文档与 `tools/test_soak_diag_config.py` 配置不变式测试。

@@ -143,7 +143,7 @@ jobs:
           retention-days: 14
 
   release:
-    name: publish firmware
+    name: stage firmware for NAS verification
     needs: gate
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-22.04
@@ -159,12 +159,18 @@ jobs:
           name: verify-${{ github.run_id }}
           path: artifacts
 
-      - name: Publish release
+      - name: Upload verified firmware to a draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          # A rerun must not create a second draft or replace published assets.
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
+          if grep -Fxq -- "$TAG" <<< "$tags"; then
+            echo "A draft or release already exists for $TAG" >&2
+            exit 1
+          fi
           # The gate built and exercised this zip; only the tag-specific name is new.
           mv artifacts/release/fnos-monitor-full.zip "fnos-monitor-${TAG}-full.zip"
           gh release create "$TAG" \
@@ -177,6 +183,7 @@ jobs:
             artifacts/build/flasher_args.json \
             artifacts/release/FLASH.txt \
             --repo "$GITHUB_REPOSITORY" \
+            --draft --target "$GITHUB_SHA" \
             --title "$TAG" \
-            --notes "Firmware built from $GITHUB_SHA by the CI gate. Download fnos-monitor-${TAG}-full.zip for the complete flash package (bootloader, partition table, app, flash_args and FLASH.txt). The fnOS companion package is built locally; see README." \
+            --notes "Firmware built from $GITHUB_SHA by the CI gate (run $GITHUB_RUN_ID). Download fnos-monitor-${TAG}-full.zip for the complete flash package (bootloader, partition table, app, flash_args and FLASH.txt). The fnOS companion package is built locally; see README." \
             --verify-tag
