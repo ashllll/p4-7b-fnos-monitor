@@ -165,6 +165,12 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          # A rerun must not create a second draft or replace published assets.
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
+          if grep -Fxq -- "$TAG" <<< "$tags"; then
+            echo "A draft or release already exists for $TAG" >&2
+            exit 1
+          fi
           # The gate built and exercised this zip; only the tag-specific name is new.
           mv artifacts/release/fnos-monitor-full.zip "fnos-monitor-${TAG}-full.zip"
           gh release create "$TAG" \
